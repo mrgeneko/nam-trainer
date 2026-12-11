@@ -498,7 +498,7 @@ static void testOptions() {
 	refuses({"--freeze-tiers", "w5"});
 	refuses({"--knob-boost", "Gain"});
 	refuses({"--init-from", "a", "--resume", "b"});
-	refuses({"--cond-hidden", "-1"});
+	refuses({"--cond-hidden", "-2"});
 	const Options w = parseOptions({"--dataset", "d", "-o", "m", "--widths", "8,3,5,8", "--knob-boost", " A = 2 ,B=3,"});
 	check(w.widths == std::vector<int>({3, 5, 8}) && w.tierLabels() == std::vector<std::string>({"lite", "w5", "full"}),
 	      "widths sorted and labelled as param_train", 0, 0);

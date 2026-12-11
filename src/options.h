@@ -33,7 +33,7 @@ struct Options {
 	long threads = 0;
 	std::vector<int> widths = {8}; // sorted, unique; default one width-8 tier
 	std::vector<std::string> tierLabels() const; // param_train's: lite, w<N>..., full
-	long condHidden = 0;
+	long condHidden = -1; // -1 = auto: defaultCondHidden(numParams), resolved once the dataset is loaded
 	double gammaBound = 0, betaBound = 0, actBound = 0; // FiLM / activation soft bounds (export schema 4); 0 = off
 	bool perTierClip = false, skipNonfiniteGrad = false, spectralNorm = false;
 	bool skipParamSensitivity = false, skipPerComboEsr = false;
@@ -48,6 +48,10 @@ struct Options {
 	bool help = false;
 	Json toJson() const;
 };
+
+// Knob-encoder hidden size when --cond-hidden is not given: 8 for 3+ knobs, off below that. Measured on the
+// 3-knob JCM900 set (six seeds); the 1-2 knob case is not measured.
+inline long defaultCondHidden(long numParams) { return numParams >= 3 ? 8 : 0; }
 
 // throws std::runtime_error on anything unknown, unsupported or malformed
 Options parseOptions(const std::vector<std::string>& args);

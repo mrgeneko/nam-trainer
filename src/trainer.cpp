@@ -354,6 +354,7 @@ int train(Options options) {
 	else
 		run.ds = std::make_unique<Dataset>(opt.dataset, opt.cropLen, opt.holdoutFrac, opt.mmap);
 	Dataset& ds = *run.ds;
+	if (opt.condHidden < 0) opt.condHidden = defaultCondHidden(ds.numParams());
 	const long nCombos = ds.numCombos();
 	const long floor = opt.valSplit > 0 ? static_cast<long>(std::ceil(1 / opt.valSplit)) : 1;
 	if (!opt.repeatsGiven) opt.repeats = floor;
