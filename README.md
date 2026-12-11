@@ -4,7 +4,7 @@ A standalone C++ command-line trainer for the parametric NAM model (A2 + FiLM kn
 parametric-nam's `param_train.py` trains with PyTorch. It runs on the CPU and needs neither Python nor PyTorch.
 
 It reads the same dataset folder (`sweep.wav`, `outputs.npy`, `params.csv`, `config.json`) and writes the same
-`.param.nam` files (every width of `--widths`, default 4 and 8, in one SlimmableContainer), the same `metrics.csv`
+`.param.nam` files (every width of `--widths`, default 8, in one SlimmableContainer), the same `metrics.csv`
 and the same end-of-run reports.
 
 It also trains ordinary static NAM models (one amp or pedal at one setting); see "Static models" below.
@@ -96,7 +96,7 @@ channel width.
 
 ### Optional features
 
-As in param_train.py: `--widths` (any list of widths from 1 to 32), `--cond-hidden`, `--spectral-norm`,
+As in param_train.py: `--widths` (default 8; any list of widths from 1 to 32), `--cond-hidden`, `--spectral-norm`,
 `--gamma-bound`, `--beta-bound`, `--act-bound` (soft bounds, below),
 `--knob-boost`, `--per-tier-clip`, `--skip-nonfinite-grad`, the `--rollback-*` options with `--max-rollbacks`,
 `--init-from` (a `.ckpt` of this program) and `--freeze-tiers`.

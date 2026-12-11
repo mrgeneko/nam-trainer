@@ -294,7 +294,7 @@ std::string usageText() {
 	       "  --loss esr|mse  --pre-emph (0.85)  --esr-floor (0.05)  --mrstft-weight (0.1)  --seed (42)\n"
 	       "  --checkpoint-dir DIR  --resume CKPT  --log-csv PATH  --[no-]cycle-checkpoints\n"
 	       "  --[no-]mmap  --modeled-by NAME\n"
-	       "  --widths LIST (4,8; each 1..32)  --cond-hidden N (0)  --spectral-norm  --init-from CKPT  --freeze-tiers LIST\n"
+	       "  --widths LIST (8; each 1..32)  --cond-hidden N (0)  --spectral-norm  --init-from CKPT  --freeze-tiers LIST\n"
 	       "  --knob-boost NAME=mult,...  --per-tier-clip  --skip-nonfinite-grad\n"
 	       "  --gamma-bound G (0=off; G<0 positive-only)  --beta-bound B (0)  --act-bound S (0)   soft bounds, export schema 4\n"
 	       "  --rollback-factor (0=off) --rollback-lr-scale (0.5) --rollback-every (25) --rollback-patience (1)\n"

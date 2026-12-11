@@ -280,8 +280,9 @@ static std::string toyDataset() {
 	return dir;
 }
 static Options runOptions(const Json& run, const std::string& dataset, const std::string& dir) {
+	// The reference runs were made with the old default widths 4,8; pin them so they still match.
 	std::vector<std::string> args = {"--dataset", dataset, "--output", dir + "/m.param.nam", "--checkpoint-dir",
-	                                 dir + "/ck", "--threads", "4"};
+	                                 dir + "/ck", "--threads", "4", "--widths", "4,8"};
 	for (const auto& a : run.at("args").items) args.push_back(a.asString());
 	return parseOptions(args);
 }
@@ -388,7 +389,7 @@ static void testResume() {
 	auto options = [&](const std::string& dir, const std::string& resume) {
 		fs::create_directories(dir + "/ck");
 		std::vector<std::string> args = {"--dataset", toy, "--output", dir + "/m.param.nam", "--checkpoint-dir",
-		                                 dir + "/ck", "--batch-size", "4", "--crop-len", "4096", "--steps-per-epoch",
+		                                 dir + "/ck", "--widths", "4,8", "--batch-size", "4", "--crop-len", "4096", "--steps-per-epoch",
 		                                 "5", "--seed", "9", "--epochs", "0", "--restart-period", "3",
 		                                 "--restart-max-period", "6", "--restart-decay", "0.9", "--stale-epochs", "0"};
 		if (!resume.empty()) args.insert(args.end(), {"--resume", resume});
@@ -678,8 +679,9 @@ static void testFeatureRuns() {
 		fs::remove_all(dir);
 		auto options = [&](const std::string& tag, const Json& args, const std::string& init) {
 			fs::create_directories(dir + "/" + tag);
+			// widths pinned to the old two-tier reference; a fixture's own --widths still wins (later flags override)
 			std::vector<std::string> a = {"--dataset", toy, "--output", dir + "/" + tag + ".param.nam", "--checkpoint-dir",
-			                              dir + "/" + tag, "--threads", "4"};
+			                              dir + "/" + tag, "--threads", "4", "--widths", "4,8"};
 			for (const auto& x : args.items) a.push_back(x.asString());
 			if (!init.empty()) a.insert(a.end(), {"--init-from", init});
 			return parseOptions(a);

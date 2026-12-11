@@ -31,7 +31,7 @@ struct Options {
 	double clipNorm = 1.0;
 	bool cycleCheckpoints = true, mmap = true;
 	long threads = 0;
-	std::vector<int> widths = {4, 8}; // sorted, unique
+	std::vector<int> widths = {8}; // sorted, unique; default one width-8 tier
 	std::vector<std::string> tierLabels() const; // param_train's: lite, w<N>..., full
 	long condHidden = 0;
 	double gammaBound = 0, betaBound = 0, actBound = 0; // FiLM / activation soft bounds (export schema 4); 0 = off

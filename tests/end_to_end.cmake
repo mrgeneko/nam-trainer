@@ -10,7 +10,7 @@ function(run)
 endfunction()
 run(${TOY} ${WORK}/data)
 set(ARGS --dataset ${WORK}/data --output ${WORK}/toy.param.nam --checkpoint-dir ${WORK}/ck
-    --batch-size 8 --crop-len 8192 --holdout-frac 0.2 --steps-per-epoch 10 --epochs 4)
+    --widths 4,8 --batch-size 8 --crop-len 8192 --holdout-frac 0.2 --steps-per-epoch 10 --epochs 4)
 run(${TRAIN} ${ARGS})
 foreach(f toy.param.nam toy.best_full.param.nam toy.best_lite.param.nam toy.optimal.param.nam ck/metrics.csv
         ck/latest.ckpt ck/best.ckpt ck/best_lite.ckpt)
