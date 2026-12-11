@@ -208,6 +208,7 @@ Options parseOptions(const std::vector<std::string>& args) {
 		if (!seen.count("--film-lr-mult")) o.filmLrMult = 1.0;
 		if (!seen.count("--pre-emph")) o.preEmph = 0;
 		if (!seen.count("--head-scale")) o.headScale = 0.01;
+		if (o.condHidden < 0) o.condHidden = 0; // static has no knobs, so the encoder is always off
 		require(o.condHidden == 0 && !o.spectralNorm && o.knobBoost.empty(),
 		        "--static has no knobs: --cond-hidden, --spectral-norm and --knob-boost do not apply");
 		// the static export folds FiLM into a plain WaveNet, which has no place for a bound
@@ -232,7 +233,7 @@ Options parseOptions(const std::vector<std::string>& args) {
 	require(o.seed >= 0 && o.seed <= 0xffffffffL, "--seed must be in [0, 2^32)");
 	require(o.threads >= 0, "--threads must be >= 0");
 	require(o.headScale >= 0 && o.lrGamma >= 0 && o.lrGamma <= 1, "--head-scale must be >= 0 and --lr-gamma in [0, 1]");
-	require(o.condHidden >= 0 && o.condHidden <= 1024, "--cond-hidden must be 0..1024");
+	require(o.condHidden >= -1 && o.condHidden <= 1024, "--cond-hidden must be -1 (auto), 0 (off) or 1..1024");
 	// gamma < 0 is param_train.py's positive-only form; a bound of 0 is off. Beta and the activation bound are
 	// off at 0, and param_train.py ignores a negative value of them silently, which would hide a typo here.
 	require(o.betaBound >= 0 && o.actBound >= 0, "--beta-bound and --act-bound must be >= 0 (0 = off)");
@@ -294,7 +295,7 @@ std::string usageText() {
 	       "  --loss esr|mse  --pre-emph (0.85)  --esr-floor (0.05)  --mrstft-weight (0.1)  --seed (42)\n"
 	       "  --checkpoint-dir DIR  --resume CKPT  --log-csv PATH  --[no-]cycle-checkpoints\n"
 	       "  --[no-]mmap  --modeled-by NAME\n"
-	       "  --widths LIST (8; each 1..32)  --cond-hidden N (0)  --spectral-norm  --init-from CKPT  --freeze-tiers LIST\n"
+	       "  --widths LIST (8; each 1..32)  --cond-hidden N (auto: 8 for 3+ knobs, else 0)  --spectral-norm  --init-from CKPT  --freeze-tiers LIST\n"
 	       "  --knob-boost NAME=mult,...  --per-tier-clip  --skip-nonfinite-grad\n"
 	       "  --gamma-bound G (0=off; G<0 positive-only)  --beta-bound B (0)  --act-bound S (0)   soft bounds, export schema 4\n"
 	       "  --rollback-factor (0=off) --rollback-lr-scale (0.5) --rollback-every (25) --rollback-patience (1)\n"
