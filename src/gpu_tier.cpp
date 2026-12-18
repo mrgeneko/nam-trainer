@@ -421,6 +421,13 @@ private:
 		yOut_.assign(cap_ * T, 0.f);
 		dy_.assign(cap_ * T, 0.f);
 		ctl_.resize(cap_);
+		// Zero the activation arena once. The regions read before any kernel writes them stay zero from here on, as
+		// nothing writes them: every layer's front pad (history) of x, the skip accumulator's front pad (the head's
+		// history) and the tail of dh (the backward convolution's taps past the end).
+		Batch b;
+		b.fill(aa_, 0, aaBytesOne_ * cap_);
+		b.sync();
+		b.run();
 	}
 
 	void paRead(Ref r, float* dst, size_t n) {
@@ -559,13 +566,8 @@ private:
 		Groups g;
 		g.push_back([=, this](Batch& b) {
 			b.copyAsync(paStage_.b, pa_.buf.b, {{0, 0, paBytes_}});
-			// zero what is read before it is written: the front pad (history) of every layer's input, and the skip
-			// accumulator's front pad (the head's history; skip_sum writes the rest); every other activation is fully
-			// written by its kernel
-			for (uint32_t e = 0; e < n; e++) {
-				b.fill(aa_, aaOff(sk_, e), static_cast<size_t>(HK - 1) * c * sizeof(float));
-				for (int l = 0; l < NL; l++) b.fill(aa_, aaOff(L_[l].x, e), static_cast<size_t>(padMax_) * c * sizeof(float));
-			}
+			// (the front pads read before they are written stay zero from plan(); every other activation is fully
+			// written by its kernel)
 			std::vector<VkBufferCopy> rc;
 			for (uint32_t e = 0; e < n; e++) rc.push_back({e * T * sizeof(float), aaOff(inp_, e), T * sizeof(float)});
 			b.copyAsync(ioAudio_.b, aa_.buf.b, rc);
@@ -624,7 +626,8 @@ private:
 	}
 
 	// Groups, from the output back:
-	//   transfers (dy in; zero the gradient accumulators, the tail of dh and the running input gradient dx);
+	//   transfers (dy in; zero the running input gradient dx). The gradient accumulators are zero already: the
+	//   forward's upload of the parameter arena wrote paHost_'s zeros there; the tail of dh stays zero from plan();
 	//   the head (gradient into the skip accumulator, and the chunk sums of the head's weight, bias and scale
 	//   gradients in wsA_, reduced in the last layer's group A);
 	//   per layer, two groups:
@@ -640,16 +643,7 @@ private:
 			std::vector<VkBufferCopy> rc;
 			for (uint32_t e = 0; e < n; e++) rc.push_back({e * T * sizeof(float), aaOff(dyd_, e), T * sizeof(float)});
 			b.copyAsync(ioDy_.b, aa_.buf.b, rc);
-			for (int i = 0; i < NL; i++) {
-				const LayerRefs& L = L_[i];
-				for (Ref r : {L.gwf, L.gl1, L.gl1b}) b.fill(pa_, r.off, r.n * sizeof(float));
-			}
-			for (Ref r : {ghw_, ghbias_, gscale_, grech_}) b.fill(pa_, r.off, r.n * sizeof(float));
-			for (uint32_t e = 0; e < n; e++) {
-				b.fill(aa_, aaOff(dh_, e) + static_cast<size_t>(T) * c * sizeof(float),
-				       static_cast<size_t>(padMax_) * c * sizeof(float));
-				b.fill(aa_, aaOff(dxs_, e), dxs_.n * sizeof(float));
-			}
+			for (uint32_t e = 0; e < n; e++) b.fill(aa_, aaOff(dxs_, e), dxs_.n * sizeof(float));
 		});
 		g.push_back([=, this](Batch& b) {
 			b.dispatchAsync(shared().headDskip, {bind(aa_, dyd_), bind(pa_, hw_), bind(aa_, dskip_)},
@@ -671,7 +665,7 @@ private:
 				}
 				const Ref dsRows = sub(dskip_, (HK - 1) * c, T * c);
 				b.dispatchAsync(wp_->mixinFilmBwd,
-				                {bind(aa_, dxs_), bind(pa_, L.l1t), bindOff(aa_, dsRows.off), bind(aa_, L.a), bind(aa_, L.hpre),
+				                {bind(aa_, dxs_), bind(pa_, L.l1t), bindOff(aa_, dsRows.off), bind(aa_, L.bt), bind(aa_, L.hpre),
 				                 bind(aa_, inp_), bind(aa_, L.gm), bind(aa_, dh_), {wsB_.buf.b, 0}},
 				                {T, c, as, wcpe, mixin ? 1u : 0u}, nWChunks(n), 1);
 				if (mixin) wgradPart(b, bind(aa_, dxs_), bind(aa_, L.a), wsM_, 0, 1, n);

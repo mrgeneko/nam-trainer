@@ -3,7 +3,9 @@
 // one example (group x = chunk over the batch; chunksPerEx chunks of ceil(n / chunksPerEx) samples per example).
 //   da[t][i] = ds[t][i] + sum_j l1t[j][i] * dx[t][j]          (mixin: dx is the next layer's input gradient;
 //                                                              without the mixin, the last layer: da = ds)
-//   v = da * leaky'(a);  dh[t][i] = v * gm[i]
+//   v = da * leaky'(z);  dh[t][i] = v * gm[i]
+// where z = hpre*gm + bt is the FiLM output before the activation, recomputed exactly as conv_film_fwd.comp computes
+// it (precise: no contraction in either), so its sign is a's without reading a.
 // and the chunk's partial sums, part[chunk][5C]:
 //   [0, C)   sum dx[t][i]       the mixin bias gradient (0 without the mixin)
 //   [C, 2C)  sum v * hpre       the FiLM gain gradient (hpre is the saved h, before FiLM)
@@ -22,7 +24,7 @@ layout(constant_id = 0) const uint CS = 8;
 layout(std430, binding = 0) readonly buffer Dx   { float dx[];   }; // [n][C] per example (unused without mixin)
 layout(std430, binding = 1) readonly buffer L1t  { float l1t[];  }; // [C][C]: l1t[j][i] = the mixin weight from a_i to x_j
 layout(std430, binding = 2) readonly buffer Ds   { float ds[];   }; // [n][C] per example
-layout(std430, binding = 3) readonly buffer A    { float a[];    }; // [n][C] saved activation
+layout(std430, binding = 3) readonly buffer Bt   { float bt[];   }; // [C] per example: FiLM bias
 layout(std430, binding = 4) readonly buffer Hpre { float hpre[]; }; // [n][C]
 layout(std430, binding = 5) readonly buffer In   { float inp[];  }; // [n]
 layout(std430, binding = 6) readonly buffer Gm   { float gm[];   }; // [C] per example
@@ -57,7 +59,7 @@ void main() {
     }
     float s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0, s4 = 0.0;
     if (live) {
-        const float g = gm[base + i];
+        const float g = gm[base + i], bti = bt[base + i];
         for (uint r = lid / C; r < rows; r += R) {
             const uint t = c0 + r, row = base + t * C, idx = row + i;
             float da = ds[idx];
@@ -65,10 +67,12 @@ void main() {
                 s0 += dx[idx];
                 for (uint j = 0; j < C; j++) da += sw[j * C + i] * dx[row + j];
             }
-            const float v = da * (a[idx] < 0.0 ? 0.01 : 1.0);
+            const float hp = hpre[idx];
+            precise float z = hp * g + bti;
+            const float v = da * (z < 0.0 ? 0.01 : 1.0);
             const float d = v * g;
             dh[idx] = d;
-            s1 += v * hpre[idx];
+            s1 += v * hp;
             s2 += v;
             s3 += d * inp[base + t];
             s4 += d;

@@ -3,6 +3,7 @@
 #include "profile.h"
 
 #include <algorithm>
+#include <future>
 
 #if defined(__x86_64__) || defined(_M_X64)
 #include <pmmintrin.h>
@@ -141,12 +142,15 @@ static double meanEnergy(const std::vector<Target>& t) {
 double Engine::step(const std::vector<std::vector<float>>& w, const Batch& b, const LossConfig& cfg,
                     std::vector<std::vector<float>>& grad, const std::vector<char>& frozen) {
 	prof::Scope profStep(&prof::phaseNs[prof::STEP]);
-	const auto targets = prepare(b, cfg);
-	const double me = meanEnergy(targets);
 	const int NT = static_cast<int>(lo_.size()), P = lo_[0].P;
 #ifdef PNAM_WITH_GPU
 	if (gpu_ && std::none_of(frozen.begin(), frozen.end(), [](char f) { return f != 0; })) {
-		// GPU: every tier over the whole minibatch in one submission per pass, sharing each kernel launch and barrier
+		// GPU: every tier over the whole minibatch in one submission per pass, sharing each kernel launch and barrier.
+		// The loss targets are prepared on the worker threads while the GPU runs the forward pass (nothing else uses
+		// the workers until the loss, which waits for them).
+		auto prepared = std::async(std::launch::async, [&] { return prepare(b, cfg); });
+		std::vector<Target> targets;
+		double me = 0;
 		grad.resize(NT);
 		std::vector<double> loss(static_cast<size_t>(NT) * b.B, 0);
 		const long N = b.lead + b.T;
@@ -157,6 +161,8 @@ double Engine::step(const std::vector<std::vector<float>>& w, const Batch& b, co
 		}
 		gpu::stepTogether(jobs, b.B, b.audio.data(), b.knobs.data(), P,
 		                  [&](const std::vector<const float*>& y, const std::vector<float*>& dy) {
+			                  targets = prepared.get();
+			                  me = meanEnergy(targets);
 			                  // the examples' losses run on the worker threads, each with its own loss state
 			                  parallel(static_cast<long>(NT) * b.B, [&](Worker& wk, long task) {
 				                  const long k = task / b.B, e = task % b.B;
@@ -173,6 +179,8 @@ double Engine::step(const std::vector<std::vector<float>>& w, const Batch& b, co
 		return total;
 	}
 #endif
+	const auto targets = prepare(b, cfg);
+	const double me = meanEnergy(targets);
 	std::vector<std::vector<float>> g(static_cast<size_t>(NT) * b.B);
 	std::vector<double> loss(static_cast<size_t>(NT) * b.B, 0);
 	parallel(static_cast<long>(NT) * b.B, [&](Worker& wk, long task) {
@@ -208,11 +216,8 @@ double Engine::step(const std::vector<std::vector<float>>& w, const Batch& b, co
 }
 
 EvalResult Engine::evaluate(const std::vector<std::vector<float>>& w, const Batch& b, const LossConfig& cfg) {
-	const auto targets = prepare(b, cfg);
-	const double me = meanEnergy(targets);
-	double rawMean = 0;
-	for (const auto& t : targets) rawMean += t.rawEnergy;
-	rawMean /= b.B;
+	// with the GPU, the targets are prepared on the worker threads while it runs the forward passes
+	auto prepared = std::async(gpu_ ? std::launch::async : std::launch::deferred, [&] { return prepare(b, cfg); });
 	const int NT = static_cast<int>(lo_.size()), P = lo_[0].P;
 	std::vector<double> loss(static_cast<size_t>(NT) * b.B, 0), esr(loss), sse(loss);
 	const long N = b.lead + b.T;
@@ -222,6 +227,11 @@ EvalResult Engine::evaluate(const std::vector<std::vector<float>>& w, const Batc
 		for (auto& y : ys) y.resize(static_cast<size_t>(b.B) * N);
 		gpuForwardAll(w, b.B, N, b.audio.data(), b.knobs.data(), ys);
 	}
+	const auto targets = prepared.get();
+	const double me = meanEnergy(targets);
+	double rawMean = 0;
+	for (const auto& t : targets) rawMean += t.rawEnergy;
+	rawMean /= b.B;
 	parallel(static_cast<long>(NT) * b.B, [&](Worker& wk, long task) {
 		const int i = static_cast<int>(task / b.B);
 		const long e = task % b.B;

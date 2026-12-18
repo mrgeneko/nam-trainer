@@ -54,7 +54,7 @@ void main() {
     for (uint i = 0; i < CS; i++) {
         float h = acc[i] + mix[i] * iv;
         hpre[o + i] = h;
-        float v = h * gm[base + i] + bt[base + i];
+        precise float v = h * gm[base + i] + bt[base + i]; // as mixin_film_bwd.comp recomputes it
         v = v < 0.0 ? 0.01 * v : v;
         a[o + i] = v;
         av[i] = v;
