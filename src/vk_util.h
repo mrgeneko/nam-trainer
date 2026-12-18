@@ -33,6 +33,7 @@ struct Ctx {
 	VkPhysicalDevice phys{};
 	bool budgetExt = false; // VK_EXT_memory_budget is enabled
 	VkDeviceSize maxBuf = ~VkDeviceSize(0); // the largest buffer the device addresses correctly (see makeBufUsage)
+	bool portability = false; // the device is a portability-subset one (MoltenVK)
 	mutable VkDeviceSize devUsed = 0; // bytes of device-local memory allocated by this program (makeBufUsage)
 	std::vector<VkCommandBuffer> spare;
 };
@@ -72,6 +73,22 @@ inline void init(Ctx& c) {
 	app.apiVersion = VK_API_VERSION_1_2; // the shaders are SPIR-V for Vulkan 1.2 and use subgroup operations
 	VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
 	ici.pApplicationInfo = &app;
+	// MoltenVK (macOS) is a portability-subset driver: the loader lists it only for an instance that asks for portability
+	// enumeration
+	std::vector<const char*> instExts;
+	{
+		uint32_t ne = 0;
+		vkEnumerateInstanceExtensionProperties(nullptr, &ne, nullptr);
+		std::vector<VkExtensionProperties> exts(ne);
+		vkEnumerateInstanceExtensionProperties(nullptr, &ne, exts.data());
+		for (const VkExtensionProperties& e : exts)
+			if (std::strcmp(e.extensionName, "VK_KHR_portability_enumeration") == 0) {
+				instExts.push_back("VK_KHR_portability_enumeration");
+				ici.flags |= 0x00000001; // VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR
+			}
+	}
+	ici.enabledExtensionCount = static_cast<uint32_t>(instExts.size());
+	ici.ppEnabledExtensionNames = instExts.data();
 	VK(vkCreateInstance(&ici, nullptr, &c.inst));
 	uint32_t ndev = 0;
 	VK(vkEnumeratePhysicalDevices(c.inst, &ndev, nullptr));
@@ -126,7 +143,10 @@ inline void init(Ctx& c) {
 		std::vector<VkExtensionProperties> exts(ne);
 		vkEnumerateDeviceExtensionProperties(phys, nullptr, &ne, exts.data());
 		for (const VkExtensionProperties& e : exts)
+		{
 			if (std::strcmp(e.extensionName, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME) == 0) c.budgetExt = true;
+			if (std::strcmp(e.extensionName, "VK_KHR_portability_subset") == 0) c.portability = true; // must be enabled when present
+		}
 	}
 	uint32_t nq = 0;
 	vkGetPhysicalDeviceQueueFamilyProperties(phys, &nq, nullptr);
@@ -144,11 +164,11 @@ inline void init(Ctx& c) {
 	qci.queueCount = 1;
 	qci.pQueuePriorities = &prio;
 	VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
-	const char* budgetName = VK_EXT_MEMORY_BUDGET_EXTENSION_NAME;
-	if (c.budgetExt) {
-		dci.enabledExtensionCount = 1;
-		dci.ppEnabledExtensionNames = &budgetName;
-	}
+	std::vector<const char*> devExts;
+	if (c.budgetExt) devExts.push_back(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
+	if (c.portability) devExts.push_back("VK_KHR_portability_subset");
+	dci.enabledExtensionCount = static_cast<uint32_t>(devExts.size());
+	dci.ppEnabledExtensionNames = devExts.data();
 	dci.queueCreateInfoCount = 1;
 	dci.pQueueCreateInfos = &qci;
 	VK(vkCreateDevice(phys, &dci, nullptr, &c.dev));
