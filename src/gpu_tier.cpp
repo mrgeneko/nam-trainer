@@ -368,6 +368,18 @@ public:
 		lossT_ = static_cast<uint32_t>(T);
 		std::memcpy(ioDyMap_, target, static_cast<size_t>(n_) * T * sizeof(float)); // ioDy_ is free: no dy is uploaded
 	}
+	// forward, the loss, and the readbacks of both (validation: no backward pass)
+	Groups forwardLossGroups() {
+		keepOut_ = true;
+		Groups g = forwardGroupsImpl();
+		keepOut_ = false;
+		Groups l = lossGroups();
+		g.insert(g.end(), l.begin(), l.end());
+		g.push_back([=, this](Batch& b) {
+			b.copyAsync(lossOut_.b, ioLossOut_.b, {{0, 0, lossLayout(lossT_).words * sizeof(float)}});
+		});
+		return g;
+	}
 	Groups stepGroupsWithLoss() {
 		Groups g = forwardGroupsImpl();
 		Groups l = lossGroups();
@@ -450,6 +462,7 @@ private:
 	// the loss on the GPU: frame gradients of the STFT terms, the sums and the loss scale (device), their readback
 	vku::Buf lossFg_, lossOut_, ioLossOut_;
 	char* ioLossOutMap_ = nullptr;
+	bool keepOut_ = false;  // with lossMode_: the output is read back too (validation)
 	bool lossMode_ = false; // this step has its loss on the GPU: no dy upload, no output readback
 	gpu::LossSpec ls_{};
 	uint32_t lossLead_ = 0, lossT_ = 0;
@@ -867,7 +880,7 @@ private:
 			for (uint32_t e = 0; e < n; e++) rc.push_back({aaOff(yOut_d_, e), e * T * sizeof(float), T * sizeof(float)});
 			b.copyAsync(aa_.buf.b, ioOut_.b, rc);
 		});
-		if (lossMode_) g.pop_back(); // the loss reads the output on the device
+		if (lossMode_ && !keepOut_) g.pop_back(); // the loss reads the output on the device
 		return g;
 	}
 
@@ -1132,6 +1145,25 @@ double stepTogetherGpuLoss(const std::vector<StepJob>& jobs, long B, const float
 	}
 	for (size_t k = 0; k < ts.size(); k++) ts[k]->endBackward(jobs[k].grad);
 	return total;
+}
+
+std::vector<double> forwardTogetherGpuLoss(const std::vector<ForwardJob>& jobs, long B, const float* audio, const float* knobs,
+                                           long P, long lead, long T, const float* target, const LossSpec& spec) {
+	std::vector<GpuTier*> ts;
+	for (const ForwardJob& j : jobs) {
+		ts.push_back(&gpuTierOf(j.tier));
+		ts.back()->begin(B, j.w, audio, knobs, P);
+		ts.back()->beginLoss(spec, target, lead, T);
+	}
+	runTogether(ts, &GpuTier::forwardLossGroups);
+	std::vector<double> loss;
+	for (size_t k = 0; k < ts.size(); k++) {
+		ts[k]->endForward();
+		std::memcpy(jobs[k].y, ts[k]->y(), static_cast<size_t>(B) * ts[k]->length() * sizeof(float));
+		loss.push_back(ts[k]->lossResult());
+		ts[k]->endLoss();
+	}
+	return loss;
 }
 
 void forwardTogether(const std::vector<ForwardJob>& jobs, long B, const float* audio, const float* knobs, long P) {

@@ -269,6 +269,69 @@ double Engine::step(const std::vector<std::vector<float>>& w, const Batch& b, co
 }
 
 EvalResult Engine::evaluate(const std::vector<std::vector<float>>& w, const Batch& b, const LossConfig& cfg) {
+#ifdef PNAM_WITH_GPU
+	if (gpu_ && b.B > 0 && !std::getenv("PNAM_CPU_LOSS")) {
+		// GPU: forward and loss on the device, in chunks of the batch tiers' capacity (each part is given the whole
+		// batch's size and mean target energy); the raw ESR is a plain sum on the worker threads
+		const int NT = static_cast<int>(lo_.size()), P = lo_[0].P;
+		const long N = b.lead + b.T;
+		std::vector<std::vector<float>> ys(NT);
+		for (auto& y : ys) y.resize(static_cast<size_t>(b.B) * N);
+		long chunk = 0;
+		for (int i = 0; i < NT; i++)
+			if (const auto it = batchTiers_.find({i, N}); it != batchTiers_.end() && it->second.tier)
+				chunk = chunk ? std::min(chunk, it->second.cap) : it->second.cap;
+		if (!chunk) chunk = GPU_FORWARD_CHUNK;
+		chunk = std::min<long>(chunk, 64);
+		gpu::LossSpec spec{cfg.mse, cfg.preEmph, cfg.floor, cfg.mrstftWeight};
+		spec.batchTotal = b.B;
+		spec.meanEnergy = b.meanEnergy >= 0 ? b.meanEnergy : meanTargetEnergy(b, cfg);
+		EvalResult r;
+		r.loss.assign(NT, 0);
+		r.esr.assign(NT, 0);
+		r.num.assign(NT, 0);
+		{
+			prof::Scope pf(&prof::phaseNs[prof::VFWD]);
+			for (long s0 = 0; s0 < b.B; s0 += chunk) {
+				const long m = std::min(chunk, b.B - s0);
+				std::vector<gpu::ForwardJob> jobs;
+				for (int i = 0; i < NT; i++) jobs.push_back({&batchTier(i, N, m), w[i].data(), ys[i].data() + s0 * N});
+				const auto l = gpu::forwardTogetherGpuLoss(jobs, m, b.audio.data() + s0 * N, b.knobs.data() + s0 * P, P, b.lead,
+				                                           b.T, b.target.data() + s0 * b.T, spec);
+				for (int i = 0; i < NT; i++) r.loss[i] += l[i];
+			}
+		}
+		prof::Scope pl(&prof::phaseNs[prof::VLOSS]);
+		std::vector<double> rawE(b.B, 0), sse(static_cast<size_t>(NT) * b.B, 0);
+		parallel(b.B, [&](Worker&, long e) {
+			double raw = 0;
+			for (long t = 0; t < b.T; t++) raw += static_cast<double>(b.target[e * b.T + t]) * b.target[e * b.T + t];
+			rawE[e] = raw;
+		});
+		parallel(static_cast<long>(NT) * b.B, [&](Worker&, long task) {
+			const int i = static_cast<int>(task / b.B);
+			const long e = task % b.B;
+			const float* y = &ys[i][e * N] + b.lead;
+			double num = 0;
+			for (long t = 0; t < b.T; t++) {
+				const double d = static_cast<double>(y[t]) - b.target[e * b.T + t];
+				num += d * d;
+			}
+			sse[task] = num;
+		});
+		double rawMean = 0;
+		for (double x : rawE) rawMean += x;
+		for (double x : rawE) r.energy += x;
+		rawMean /= b.B;
+		for (int i = 0; i < NT; i++)
+			for (int e = 0; e < b.B; e++) {
+				const double num = sse[static_cast<size_t>(i) * b.B + e];
+				r.num[i] += num;
+				r.esr[i] += num / std::max(rawE[e], static_cast<double>(cfg.floor) * rawMean + 1e-12) / b.B;
+			}
+		return r;
+	}
+#endif
 	// with the GPU, the targets are prepared on the worker threads while it runs the forward passes
 	auto prepared = std::async(gpu_ ? std::launch::async : std::launch::deferred, [&] { return prepare(b, cfg); });
 	const int NT = static_cast<int>(lo_.size()), P = lo_[0].P;

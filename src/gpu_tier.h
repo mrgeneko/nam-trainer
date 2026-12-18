@@ -58,5 +58,10 @@ struct ForwardJob {
 	float* y; // B examples
 };
 void forwardTogether(const std::vector<ForwardJob>& jobs, long B, const float* audio, const float* knobs, long P);
+// forwardTogether with the loss computed on the device too (validation): B <= 64 examples of lead + T samples,
+// targets [B][T], as stepTogetherGpuLoss; also fills each job's y. Returns each tier's loss (the examples' sum, each
+// divided as spec says: spec.batchTotal / meanEnergy when the call is a part of a larger batch).
+std::vector<double> forwardTogetherGpuLoss(const std::vector<ForwardJob>& jobs, long B, const float* audio, const float* knobs,
+                                           long P, long lead, long T, const float* target, const LossSpec& spec);
 
 } // namespace pnam::gpu
