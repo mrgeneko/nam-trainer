@@ -4,6 +4,7 @@
 #include "trainer.h"
 
 #include <algorithm>
+#include <optional>
 #include <future>
 #include <atomic>
 #include <chrono>
@@ -265,8 +266,19 @@ struct Run {
 		double total = 0;
 		std::vector<double> esr(nt, 0);
 		const Weights w = effective();
-		for (const auto& crops : plan) {
-			const EvalResult r = engine->evaluate(w, makeBatch(crops.data(), static_cast<int>(crops.size())), loss);
+		// the next window batch is cut on another thread while this one is evaluated
+		auto cut = [&](size_t k) {
+			return std::async(std::launch::async, [&, k] {
+				prof::Scope pb(&prof::phaseNs[prof::VBATCH]);
+				return makeBatch(plan[k].data(), static_cast<int>(plan[k].size()));
+			});
+		};
+		std::future<Batch> next;
+		if (!plan.empty()) next = cut(0);
+		for (size_t k = 0; k < plan.size(); k++) {
+			const Batch vb = next.get();
+			if (k + 1 < plan.size()) next = cut(k + 1);
+			const EvalResult r = engine->evaluate(w, vb, loss);
 			for (int i = 0; i < nt; i++) {
 				total += r.loss[i];
 				esr[i] += r.esr[i];

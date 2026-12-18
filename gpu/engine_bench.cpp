@@ -78,8 +78,16 @@ int main(int argc, char** argv) {
 		e.evaluate(w, val, cfg);
 		ev = std::min(ev, ms(t0, now()));
 	}
+	// a validation right after a training step (the activation arena changes storage between them)
+	double evAfter = 1e30;
+	for (int r = 0; r < 3; r++) {
+		e.step(w, train, cfg, g);
+		const auto t0 = now();
+		e.evaluate(w, val, cfg);
+		evAfter = std::min(evAfter, ms(t0, now()));
+	}
 	std::string ws;
 	for (int c : widths) ws += (ws.empty() ? "" : ",") + std::to_string(c);
-	std::printf("%s widths %s B=%d T=%ld: step best %.1f ms, median %.1f ms; validation (64) best %.1f ms\n",
-	            gpu ? "vulkan" : "cpu", ws.c_str(), B, T, st[0], st[st.size() / 2], ev);
+	std::printf("%s widths %s B=%d T=%ld: step best %.1f ms, median %.1f ms; validation (64) best %.1f ms, after a step %.1f ms\n",
+	            gpu ? "vulkan" : "cpu", ws.c_str(), B, T, st[0], st[st.size() / 2], ev, evAfter);
 }
