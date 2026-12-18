@@ -32,6 +32,7 @@ struct Ctx {
 	VkDeviceSize storageAlign = 256; // minStorageBufferOffsetAlignment of the device (at most 256 by the specification)
 	VkPhysicalDevice phys{};
 	bool budgetExt = false; // VK_EXT_memory_budget is enabled
+	VkDeviceSize maxBuf = ~VkDeviceSize(0); // the largest buffer the device addresses correctly (see makeBufUsage)
 	mutable VkDeviceSize devUsed = 0; // bytes of device-local memory allocated by this program (makeBufUsage)
 	std::vector<VkCommandBuffer> spare;
 };
@@ -102,6 +103,15 @@ inline void init(Ctx& c) {
 		throw std::runtime_error(std::string(props.deviceName) +
 		                         ": needs Vulkan 1.2 with subgroup arithmetic in compute shaders, subgroups of 8+ lanes");
 	c.storageAlign = std::max<VkDeviceSize>(1, props.limits.minStorageBufferOffsetAlignment);
+	{ // a storage buffer is addressed within maxStorageBufferRange and one memory allocation holds at most
+		// maxMemoryAllocationSize: a larger buffer is not refused by every driver, and its part past the limit reads and
+		// writes garbage
+		VkPhysicalDeviceMaintenance3Properties m3{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_3_PROPERTIES};
+		VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+		p2.pNext = &m3;
+		vkGetPhysicalDeviceProperties2(phys, &p2);
+		c.maxBuf = std::min<VkDeviceSize>(props.limits.maxStorageBufferRange, m3.maxMemoryAllocationSize);
+	}
 	// PNAM_GPU_STORAGE_ALIGN=N (a power of two up to 256) raises it, to run the offset-shift path on a device whose own
 	// limit is smaller (the tests do)
 	if (const char* e = std::getenv("PNAM_GPU_STORAGE_ALIGN")) {
@@ -174,6 +184,14 @@ inline uint32_t findMemFlags(const Ctx& c, uint32_t bits, VkMemoryPropertyFlags 
 // buffer with the given usage; device-local when `deviceLocal`, else host-visible and coherent
 inline Buf makeBufUsage(const Ctx& c, size_t bytes, VkBufferUsageFlags usage, bool deviceLocal) {
 	Buf out;
+	if (bytes > c.maxBuf) {
+		std::fprintf(stderr,
+		             "Vulkan: a buffer of %llu MiB is larger than the device addresses (%llu MiB). The batch is too big for one "
+		             "buffer: use a smaller --batch-size or --crop-len (the activations of a step grow with their product), "
+		             "or --device cpu.\n",
+		             static_cast<unsigned long long>(bytes >> 20), static_cast<unsigned long long>(c.maxBuf >> 20));
+		std::exit(2);
+	}
 	VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
 	bi.size = bytes;
 	bi.usage = usage;
