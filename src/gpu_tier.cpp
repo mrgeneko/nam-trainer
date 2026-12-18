@@ -34,7 +34,9 @@ constexpr int HK = HEAD_KERNEL;
 static_assert(HK == 16, "head_bwd_part.comp keeps HEAD_KERNEL (HKM) sums per thread: update it with HEAD_KERNEL");
 constexpr size_t ALIGN = 256; // byte alignment of every sub-range (storage buffer offset alignment)
 constexpr uint32_t WG_CHUNK = 128;   // samples per chunk of the mixin bias and input gain partials (their CH)
-constexpr uint32_t WT_CHUNK = 1024;
+constexpr uint32_t WT_CHUNK = 2048;
+constexpr uint32_t MX_CHUNK = 4096; // the fused mixin + FiLM backward's chunks (widths <= 8: it also sums the mixin weight gradient, and its
+                                     // per-chunk tree reduction is worth amortizing over more samples)
 constexpr int SKIP_EVERY = 8; // layers per skip_sum dispatch (each runs beside the next layer's forward; 2-8 measure alike)  // samples per chunk of the weight-gradient partials (conv_bwd_wgrad_tile; 512-1024 fastest)
 using Push = std::array<uint32_t, 16>;
 
@@ -703,6 +705,11 @@ private:
 	uint32_t nChunks(uint32_t n) const { return n * chunksPerEx(); }
 	uint32_t wChunksPerEx() const { return (T_ + WT_CHUNK - 1) / WT_CHUNK; }
 	uint32_t nWChunks(uint32_t n) const { return n * wChunksPerEx(); }
+	// chunks of the fused mixin + FiLM backward (wsB_, wsM_): larger than the convolution's for the widths that fuse the
+	// mixin weight gradient; the wider ones run wgrad_tile on wsM_ and share its chunks
+	uint32_t mxChunk() const { return c_ <= 8 ? MX_CHUNK : WT_CHUNK; }
+	uint32_t mxChunksPerEx() const { return (T_ + mxChunk() - 1) / mxChunk(); }
+	uint32_t nMxChunks(uint32_t n) const { return n * mxChunksPerEx(); }
 	// g[k][j][i] += sum over the batch of d[t][i] * x[t + k*dil][j], in two steps: wgradPart writes the chunk partial
 	// sums into ws, then reduce() adds the chunks into g.
 	void wgradPart(Batch& b, Bind d, Bind x, uint32_t xShift, const Arena& ws, uint32_t dil, uint32_t K, uint32_t n) {
@@ -876,7 +883,7 @@ private:
 	//        weight partials (read dh) and dx += conv^T(dh) (dx is no longer read by A);
 	//   the first layer's weight reduce and the input gain partials; their reduce; the readback copies.
 	Groups backwardGroupsImpl() {
-		const uint32_t T = T_, c = c_, as = as_, n = n_, cpe = chunksPerEx(), wcpe = wChunksPerEx();
+		const uint32_t T = T_, c = c_, as = as_, n = n_, cpe = chunksPerEx(), wcpe = wChunksPerEx(), mcpe = mxChunksPerEx();
 		Groups g;
 		g.push_back([=, this](Batch& b) {
 			if (!lossMode_) { // (with the loss on the device, dy is already there)
@@ -908,19 +915,19 @@ private:
 				b.dispatchAsync(wp_->mixinFilmBwd,
 				                {bind(aa_, dxs_), bind(pa_, L.l1t), dsRows.bind, bind(aa_, L.bt), bind(aa_, L.hpre),
 				                 bind(aa_, inp_), bind(aa_, L.gm), bind(aa_, dh_), {wsB_.buf.b, 0}, {wsM_.buf.b, 0}},
-				                {T, c, as, wcpe, mixin ? 1u : 0u, dsRows.shift}, nWChunks(n), 1);
+				                {T, c, as, mcpe, mixin ? 1u : 0u, dsRows.shift}, nMxChunks(n), 1);
 				// (c <= 8: the pass above also wrote the mixin weight gradient's chunk sums into wsM_)
 				if (mixin && c > 8) wgradPart(b, bind(aa_, dxs_), bind(aa_, L.a), 0, wsM_, 0, 1, n);
 			});
 			g.push_back([=, this](Batch& b) { // B
 				const LayerRefs& L = L_[i];
 				if (mixin) {
-					reduce(b, wsB_, L.gl1b, c, nWChunks(n), 5 * c);
-					reduce(b, wsM_, L.gl1, c * c, nWChunks(n), c * c);
+					reduce(b, wsB_, L.gl1b, c, nMxChunks(n), 5 * c);
+					reduce(b, wsM_, L.gl1, c * c, nMxChunks(n), c * c);
 				}
 				// each example's FiLM sums (values [C, 5C) of its chunk rows) into fp_[e][i]
 				b.dispatchAsync(shared().chunkReduce, {{wsB_.buf.b, 0}, {fp_.buf.b, 0}},
-				                {wcpe, 5 * c, c, NL * 4 * c, 0, static_cast<uint32_t>(i) * 4 * c}, 4 * c, n);
+				                {mcpe, 5 * c, c, NL * 4 * c, 0, static_cast<uint32_t>(i) * 4 * c}, 4 * c, n);
 				const uint32_t K = KERNEL[i], dil = DILATION[i], pad = padOf(i);
 				const View xv = view(aa_, esub(L.x, (padMax_ - pad) * c, (pad + T) * c));
 				wgradPart(b, bind(aa_, dh_), xv.bind, xv.shift, wsA_, dil, K, n);
