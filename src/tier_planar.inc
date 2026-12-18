@@ -241,11 +241,19 @@ private:
 	}
 
 	template <int I> void fwdLayer(long c0, long n) {
+		static_assert(NL <= prof::MAXL, "raise prof::MAXL");
 		Layer& L = L_[I];
 		float* h = L.hpre.data() + c0;
-		KN::template conv<KERNEL[I]>(h, T, L.x.data() + c0, Tx(I), DILATION[I], L.wf.data(), L.bias, nullptr, 0, n);
-		filmAct(L.gamma, L.beta, L.mix, in.data() + c0, h, abuf.data(), skip.data() + (HK - 1 + c0), n);
+		{
+			prof::Scope s(&prof::layerNs[I][prof::FWD_CONV]);
+			KN::template conv<KERNEL[I]>(h, T, L.x.data() + c0, Tx(I), DILATION[I], L.wf.data(), L.bias, nullptr, 0, n);
+		}
+		{
+			prof::Scope s(&prof::layerNs[I][prof::FWD_FILM]);
+			filmAct(L.gamma, L.beta, L.mix, in.data() + c0, h, abuf.data(), skip.data() + (HK - 1 + c0), n);
+		}
 		if constexpr (I != NL - 1) {
+			prof::Scope s(&prof::layerNs[I][prof::FWD_MIX]);
 			Layer& next = L_[I + 1];
 			float* nx = next.x.data() + pad(I + 1) + c0;
 			float* t = tmp.data();
@@ -262,11 +270,15 @@ private:
 
 	template <int I> void bwdLayer(long c0, long n) {
 		Layer& L = L_[I];
-		reAct(L.gamma, L.beta, L.hpre.data() + c0, abuf.data(), n);
+		{
+			prof::Scope s(&prof::layerNs[I][prof::BWD_FILM]);
+			reAct(L.gamma, L.beta, L.hpre.data() + c0, abuf.data(), n);
+		}
 		const float* ds = dskip.data() + HK - 1 + c0;
 		const float* dap = ds;
 		long das = Sk;
 		if constexpr (I != NL - 1) {
+			prof::Scope s(&prof::layerNs[I][prof::BWD_MIX]);
 			KN::template conv<1>(da.data(), CHs, dx.data(), CHs, 0, L.l1t.data(), nullptr, ds, Sk, n);
 			KN::template corr<1>(L.gl1.data(), dx.data(), CHs, abuf.data(), CHs, 0, n);
 			for (int c = 0; c < C; c++) {
@@ -287,8 +299,12 @@ private:
 		} else {
 			std::fill(L.dh.begin(), L.dh.end(), 0.f);
 		}
-		filmBack(L.gamma, dap, das, abuf.data(), L.hpre.data() + c0, in.data() + c0, dh, dhs, L.dg, L.db, L.gmix,
-		         L.gbias, n);
+		{
+			prof::Scope s(&prof::layerNs[I][prof::BWD_FILM]);
+			filmBack(L.gamma, dap, das, abuf.data(), L.hpre.data() + c0, in.data() + c0, dh, dhs, L.dg, L.db, L.gmix,
+			         L.gbias, n);
+		}
+		prof::Scope s(&prof::layerNs[I][prof::BWD_CONV]);
 		KN::template corr<KERNEL[I]>(L.gwf.data(), dh, dhs, L.x.data() + c0, Tx(I), DILATION[I], n);
 		KN::template conv<KERNEL[I]>(dx.data(), CHs, dh, dhs, DILATION[I], L.wt.data(), nullptr, dx.data(), CHs, n);
 	}
