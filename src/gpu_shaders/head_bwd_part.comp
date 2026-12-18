@@ -1,0 +1,76 @@
+#version 450
+// Head weight, bias and scale gradients, per chunk: one workgroup per chunk of consecutive samples of one example
+// (group x = chunk over the batch; chunksPerEx chunks of ceil(n / chunksPerEx) samples per example).
+//   part[chunk][k*C + c]    = sum over the chunk's t of skip[t + k][c] * dy[t] * headScale
+//   part[chunk][HK*C]       = sum of dy[t] * headScale                     (head bias)
+//   part[chunk][HK*C + 1]   = sum of dy[t] * yRaw[t]                       (head scale)
+// chunk_reduce.comp adds the chunks into the gradients. Thread mapping as in mixin_film_bwd.comp: the first R*C
+// threads (R = 256 / C) each own channel c = lid % C and walk rows lid / C, lid / C + R, ...; the R sums of each
+// value are added in shared memory, as a tree.
+layout(local_size_x = 256) in;
+const uint HKM = 16; // HEAD_KERNEL
+
+layout(std430, binding = 0) readonly buffer Skip { float skip[]; }; // [T + HK - 1][C] per example
+layout(std430, binding = 1) readonly buffer Dy   { float dy[];   }; // [T] per example
+layout(std430, binding = 2) readonly buffer YRaw { float yRaw[]; }; // [T] per example
+layout(std430, binding = 3) writeonly buffer Part { float part[]; }; // [nChunks][HK*C + 2]
+
+layout(push_constant) uniform P {
+    uint T;
+    uint C;
+    uint HK; // must be HKM
+    float hbias;
+    float headScale;
+    uint as;
+    uint chunksPerEx;
+} p;
+
+shared float red[(HKM + 2) * 256];
+
+void main() {
+    const uint C = p.C, lid = gl_LocalInvocationID.x;
+    const uint ch = gl_WorkGroupID.x;
+    const uint base = (ch / p.chunksPerEx) * p.as;
+    const uint CHn = (p.T + p.chunksPerEx - 1) / p.chunksPerEx;
+    const uint c0 = (ch % p.chunksPerEx) * CHn;
+    const uint rows = c0 < p.T ? min(CHn, p.T - c0) : 0u;
+    const uint R = 256u / C;
+    const uint c = lid % C;
+    float acc[HKM];
+    for (uint k = 0; k < HKM; k++) acc[k] = 0.0;
+    float sb = 0.0, ss = 0.0;
+    if (lid < R * C) {
+        for (uint r = lid / C; r < rows; r += R) {
+            const uint t = c0 + r;
+            const float d = dy[base + t];
+            const float dv = d * p.headScale;
+            for (uint k = 0; k < HKM; k++) acc[k] += skip[base + (t + k) * C + c] * dv;
+            if (c == 0u) {
+                sb += dv;
+                ss += d * yRaw[base + t];
+            }
+        }
+    }
+    for (uint k = 0; k < HKM; k++) red[k * 256u + lid] = acc[k];
+    red[HKM * 256u + lid] = sb;
+    red[(HKM + 1u) * 256u + lid] = ss;
+    barrier();
+    // tree over the rows of each channel (thread lid = channel + j*C), as in mixin_film_bwd.comp
+    uint P2 = 1u;
+    while (P2 * 2u <= R) P2 *= 2u;
+    if (lid < (R - P2) * C)
+        for (uint v = 0; v < HKM + 2u; v++) red[v * 256u + lid] += red[v * 256u + lid + P2 * C];
+    barrier();
+    for (uint h = P2 / 2u; h > 0u; h /= 2u) {
+        if (lid < h * C)
+            for (uint v = 0; v < HKM + 2u; v++) red[v * 256u + lid] += red[v * 256u + lid + h * C];
+        barrier();
+    }
+    const uint W = HKM * C + 2u;
+    for (uint q = lid; q < W; q += 256u) {
+        float s;
+        if (q < HKM * C) s = red[(q / C) * 256u + q % C]; // q = k*C + c
+        else s = red[(HKM + (q - HKM * C)) * 256u];      // bias and scale sums live in channel 0
+        part[ch * W + q] = s;
+    }
+}

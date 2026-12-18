@@ -6,6 +6,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <stdexcept>
+#include <string>
 #include <vector>
 
 #define VK(call)                                                                    \
@@ -60,7 +62,7 @@ inline std::vector<uint32_t> loadSpv(const char* path) {
 // Creates the instance, the first physical device with a compute queue, and the shared pools.
 inline void init(Ctx& c) {
 	VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
-	app.apiVersion = VK_API_VERSION_1_0;
+	app.apiVersion = VK_API_VERSION_1_2; // the shaders are SPIR-V for Vulkan 1.2 and use subgroup operations
 	VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
 	ici.pApplicationInfo = &app;
 	VK(vkCreateInstance(&ici, nullptr, &c.inst));
@@ -82,9 +84,17 @@ inline void init(Ctx& c) {
 			break;
 		}
 	}
-	VkPhysicalDeviceProperties props;
-	vkGetPhysicalDeviceProperties(phys, &props);
+	VkPhysicalDeviceSubgroupProperties sgp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};
+	VkPhysicalDeviceProperties2 props2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+	props2.pNext = &sgp;
+	vkGetPhysicalDeviceProperties2(phys, &props2);
+	const VkPhysicalDeviceProperties& props = props2.properties;
 	std::printf("device: %s\n", props.deviceName);
+	// the reductions sum with subgroup arithmetic and size their shared memory for subgroups of 8 or more lanes
+	if (props.apiVersion < VK_API_VERSION_1_2 || !(sgp.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) ||
+	    !(sgp.supportedOperations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) || sgp.subgroupSize < 8)
+		throw std::runtime_error(std::string(props.deviceName) +
+		                         ": needs Vulkan 1.2 with subgroup arithmetic in compute shaders, subgroups of 8+ lanes");
 	vkGetPhysicalDeviceMemoryProperties(phys, &c.mem);
 	uint32_t nq = 0;
 	vkGetPhysicalDeviceQueueFamilyProperties(phys, &nq, nullptr);

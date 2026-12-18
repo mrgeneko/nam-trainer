@@ -1,0 +1,40 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+// Adds chunk partial sums. One workgroup per (value w, group y):
+//   out[outOff + y * outStride + w] (+)= sum over k < chunks of part[(y * chunks + k) * stride + off + w]
+// With one group it sums every chunk of the batch into a parameter gradient (accumulate = 1); with one group per
+// example it gives each example's own sums (the FiLM partials). Subgroup sums, then across subgroups in shared memory;
+// needs a subgroup size of at least 8 (checked on the host).
+layout(local_size_x = 256) in;
+const uint SMAX = 32; // most subgroups per workgroup (256 / 8)
+
+layout(std430, binding = 0) readonly buffer Part { float part[]; };
+layout(std430, binding = 1) buffer Out            { float outv[]; };
+
+layout(push_constant) uniform P {
+    uint chunks;     // chunks per group
+    uint stride;     // floats per chunk row of part
+    uint off;        // offset of the values within a row
+    uint outStride;  // floats between the groups' outputs
+    uint accumulate; // 1: add to out, 0: overwrite
+    uint outOff;     // floats before group 0's output
+} p;
+
+shared float red[SMAX];
+
+void main() {
+    const uint w = gl_WorkGroupID.x, y = gl_WorkGroupID.y, tid = gl_LocalInvocationID.x;
+    const uint row0 = y * p.chunks;
+    float acc = 0.0;
+    for (uint k = tid; k < p.chunks; k += 256) acc += part[(row0 + k) * p.stride + p.off + w];
+    acc = subgroupAdd(acc);
+    if (gl_SubgroupInvocationID == 0u) red[gl_SubgroupID] = acc;
+    barrier();
+    if (tid == 0u) {
+        float s = 0.0;
+        for (uint g = 0; g < gl_NumSubgroups; g++) s += red[g];
+        const uint o = p.outOff + y * p.outStride + w;
+        outv[o] = p.accumulate != 0u ? outv[o] + s : s;
+    }
+}
