@@ -1,9 +1,14 @@
 #version 450
-// Fused layer forward for B examples (group y = example): the dilated causal convolution (as conv_fwd.comp), then
-// the FiLM epilogue (as film_fwd.comp) on the same element:
+// Fused layer forward for B examples (group y = example): the dilated causal convolution, then the FiLM epilogue on
+// the same element:
 //   hpre = conv + mix*in;  a = leaky(hpre*gm + bt);  sk += a
-// Saves the separate FiLM dispatch and one read and write of hpre per layer.
+// and, when mixin != 0, the mixin (as the per-element conv_res_fwd.comp did): xn = x + conv1x1(a) + l1b, where x at
+// sample t is the last tap's row (storage row t + pad), just loaded. Saves the mixin's dispatch and its reads of a and x.
+// One invocation per sample computes all CS channels. CS (the channel count) is a specialization constant, so the
+// loops unroll and every weight index is uniform across the workgroup (scalar loads); each input row is loaded once
+// per tap instead of once per output channel. The sums run in the same order as the per-element version.
 layout(local_size_x = 64) in;
+layout(constant_id = 0) const uint CS = 8;
 
 layout(std430, binding = 0) readonly buffer X    { float x[];    }; // [n + pad][C] per example (history)
 layout(std430, binding = 1) readonly buffer W    { float w[];    }; // [K][C][C]  (k, j, i)
@@ -15,34 +20,51 @@ layout(std430, binding = 6) readonly buffer Bt   { float bt[];   }; // [C] per e
 layout(std430, binding = 7) readonly buffer Mix  { float mix[];  }; // [C] shared
 layout(std430, binding = 8) writeonly buffer A   { float a[];    }; // [n][C] per example
 layout(std430, binding = 9) buffer Sk           { float sk[];   }; // [n][C] per example: skip accumulator
+layout(std430, binding = 10) readonly buffer L1W { float l1w[];  }; // [C][C] (j, i): mixin weights
+layout(std430, binding = 11) readonly buffer L1B { float l1b[];  }; // [C]: mixin bias
+layout(std430, binding = 12) writeonly buffer Xn { float xn[];   }; // [n][C] per example: the next layer's input
 
 layout(push_constant) uniform P {
     uint n;
     uint dil;
     uint K;
-    uint C;
+    uint C; // == CS
     uint as;
+    uint mixin; // 1: also write xn
 } p;
 
 void main() {
-    uint idx = gl_GlobalInvocationID.x;
-    uint total = p.n * p.C;
-    if (idx >= total) return;
+    uint t = gl_GlobalInvocationID.x;
+    if (t >= p.n) return;
     uint base = gl_WorkGroupID.y * p.as;
-    uint t = idx / p.C;
-    uint i = idx % p.C;
-    float acc = bias[i];
+    float acc[CS];
+    for (uint i = 0; i < CS; i++) acc[i] = bias[i];
     for (uint k = 0; k < p.K; k++) {
-        uint xrow = base + (t + k * p.dil) * p.C;
-        uint wbase = k * p.C * p.C + i;
-        for (uint j = 0; j < p.C; j++) {
-            acc += w[wbase + j * p.C] * x[xrow + j];
+        uint xrow = base + (t + k * p.dil) * CS;
+        uint wb = k * CS * CS;
+        for (uint j = 0; j < CS; j++) {
+            float xv = x[xrow + j];
+            for (uint i = 0; i < CS; i++) acc[i] += w[wb + j * CS + i] * xv;
         }
     }
-    float h = acc + mix[i] * inp[base + t];
-    hpre[base + idx] = h;
-    float v = h * gm[base + i] + bt[base + i];
-    v = v < 0.0 ? 0.01 * v : v;
-    a[base + idx] = v;
-    sk[base + idx] += v;
+    float iv = inp[base + t];
+    uint o = base + t * CS;
+    float av[CS];
+    for (uint i = 0; i < CS; i++) {
+        float h = acc[i] + mix[i] * iv;
+        hpre[o + i] = h;
+        float v = h * gm[base + i] + bt[base + i];
+        v = v < 0.0 ? 0.01 * v : v;
+        a[o + i] = v;
+        sk[o + i] += v;
+        av[i] = v;
+    }
+    if (p.mixin != 0) {
+        uint xrow = base + (t + (p.K - 1) * p.dil) * CS;
+        float r[CS];
+        for (uint i = 0; i < CS; i++) r[i] = x[xrow + i] + l1b[i];
+        for (uint j = 0; j < CS; j++)
+            for (uint i = 0; i < CS; i++) r[i] += l1w[j * CS + i] * av[j];
+        for (uint i = 0; i < CS; i++) xn[o + i] = r[i];
+    }
 }
