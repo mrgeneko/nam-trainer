@@ -9,7 +9,8 @@
 // loops unroll and every weight index is uniform across the workgroup (scalar loads); each input row is loaded once
 // per tap. Sums run in the same order as a per-element version. With HALF the stored x, hpre, a and xn are half
 // (half.glsl); hpre is rounded before the FiLM so that the backward pass recomputes the same activation from it.
-// (skip_sum.comp adds the layers' a into the skip accumulator a few layers at a time.)
+// (skip_sum.comp adds the layers' a into the skip accumulator a few layers at a time; for widths <= 8 a is not stored
+// at all: it computes a from hpre.)
 layout(local_size_x = 64) in;
 layout(constant_id = 0) const uint CS = 8;
 #include "half.glsl"
@@ -72,7 +73,7 @@ void main() {
         av[i] = v < 0.0 ? 0.01 * v : v;
     }
     STROW(hpre, o, hv, CS);
-    STROW(a, o, av, CS);
+    if (CS > 8u) STROW(a, o, av, CS); // (up to width 8 skip_sum.comp computes a from hpre)
     if (p.mixin != 0) {
         uint xrow = base + p.xo + (t + (p.K - 1) * p.dil) * CS;
         float r[CS];

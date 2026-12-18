@@ -4,11 +4,16 @@
 // added in layer order (as a per-layer sk += a would), so the result is the same. The first call starts from 0
 // (accumulate = 0). The layers' activations sit at a fixed stride ls (floats of the float32 layout) in the activation
 // arena, from the bound offset of layer l0's. One invocation per pair of elements (half.glsl).
+// Widths <= 8 do not store a: the layers' hpre is bound instead, and a = leaky(hpre * gm + bt) is computed here exactly
+// as conv_film_fwd.comp computes it (hpre is stored rounded as the FiLM saw it; gm and bt per layer and example from the
+// whole arena, bound as fl); the result is rounded as the stored a was.
 layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint CS = 8;
 #include "half.glsl"
 
 layout(std430, binding = 0) readonly buffer A    { uint a[];  }; // layer l, example e: [n][C] at e*as + l*ls
 layout(std430, binding = 1) buffer Sk  { uint sk[]; }; // [n][C] per example
+layout(std430, binding = 2) readonly buffer Fl { float fl[]; }; // the whole arena as floats (gm, bt)
 
 layout(push_constant) uniform P {
     uint count; // n * C
@@ -17,6 +22,9 @@ layout(push_constant) uniform P {
     uint L;     // layers
     uint accumulate;
     uint sko;   // elements added to sk indices (the view is bound at the device's offset alignment)
+    uint gmo;   // floats: layer l0's gm in the arena (example 0)
+    uint bto;   // floats: layer l0's bt
+    uint lsg;   // floats between layers' gm (and bt)
 } p;
 
 void main() {
@@ -28,6 +36,17 @@ void main() {
     vec2 s = vec2(0.0);
     const uint sb = base + p.sko;
     if (p.accumulate != 0u) s = two ? LD2(sk, sb) : vec2(LD(sk, sb), 0.0);
-    for (uint l = 0; l < p.L; l++) s += two ? LD2(a, base + l * lstride) : vec2(LD(a, base + l * lstride), 0.0);
+    if (CS <= 8u) {
+        const uint e = gl_WorkGroupID.y, c0 = idx % CS, c1 = (idx + 1u) % CS;
+        for (uint l = 0; l < p.L; l++) {
+            const vec2 h = two ? LD2(a, base + l * lstride) : vec2(LD(a, base + l * lstride), 0.0);
+            const uint g = p.gmo + l * p.lsg + e * p.as, b = p.bto + l * p.lsg + e * p.as;
+            precise float v0 = h.x * fl[g + c0] + fl[b + c0];
+            precise float v1 = h.y * fl[g + c1] + fl[b + c1];
+            s += vec2(rnd(v0 < 0.0 ? 0.01 * v0 : v0), two ? rnd(v1 < 0.0 ? 0.01 * v1 : v1) : 0.0);
+        }
+    } else {
+        for (uint l = 0; l < p.L; l++) s += two ? LD2(a, base + l * lstride) : vec2(LD(a, base + l * lstride), 0.0);
+    }
     if (two) ST2(sk, sb, s) else sk[sb] = floatBitsToUint(s.x);
 }
