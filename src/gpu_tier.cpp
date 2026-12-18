@@ -56,7 +56,7 @@ struct WidthPipes {
 struct Shared {
 	vku::Ctx ctx;
 	std::mutex mu;
-	vku::Pipe skipSum, chunkReduce, gainGradPart, headFwd, headDskip, headPart, inputGain;
+	vku::Pipe ctlScatter, skipSum, chunkReduce, gainGradPart, headFwd, headDskip, headPart, inputGain;
 	std::mutex widthMu;
 	std::map<uint32_t, WidthPipes> byWidth; // node-based: references stay valid as widths are added
 };
@@ -77,6 +77,7 @@ Shared& shared() {
 		auto* sh = new Shared;
 		vku::init(sh->ctx);
 		auto& c = sh->ctx;
+		sh->ctlScatter = vku::makePipe(c, shaderPath("ctl_scatter.spv").c_str(), 2, PUSH_BYTES);
 		sh->skipSum = vku::makePipe(c, shaderPath("skip_sum.spv").c_str(), 2, PUSH_BYTES);
 		sh->chunkReduce = vku::makePipe(c, shaderPath("chunk_reduce.spv").c_str(), 2, PUSH_BYTES);
 		sh->gainGradPart = vku::makePipe(c, shaderPath("input_gain_grad_part.spv").c_str(), 3, PUSH_BYTES);
@@ -389,9 +390,11 @@ private:
 		pa_.top = aa_.top = 0;
 		build([](Arena& a, size_t n) { return take(a, n); });
 		if (pa_.top != paBytes || aa_.top != aaOne) throw std::logic_error("gpu tier: arena plan mismatch");
-		for (int i = 1; i < NL; i++) // skip_sum.comp steps through the layers' activations at one stride
-			if (L_[i].a.off - L_[i - 1].a.off != L_[1].a.off - L_[0].a.off)
-				throw std::logic_error("gpu tier: the layers' activations are not at a fixed stride");
+		for (int i = 1; i < NL; i++) // skip_sum.comp and ctl_scatter.comp step through the layers at one stride
+			if (L_[i].a.off - L_[i - 1].a.off != L_[1].a.off - L_[0].a.off ||
+			    L_[i].gm.off - L_[i - 1].gm.off != L_[1].gm.off - L_[0].gm.off ||
+			    L_[i].bt.off - L_[i - 1].bt.off != L_[1].gm.off - L_[0].gm.off)
+				throw std::logic_error("gpu tier: the layers' arrays are not at a fixed stride");
 		paBytes_ = paBytes;
 		aaBytesOne_ = (aaOne + ALIGN - 1) / ALIGN * ALIGN;
 		as_ = static_cast<uint32_t>(aaBytesOne_ / sizeof(float));
@@ -410,7 +413,7 @@ private:
 		const size_t T = T_, C = c_;
 		ioAudio_ = vku::makeBufUsage(c, cap_ * T * sizeof(float), hostUse, false);
 		ioDy_ = vku::makeBufUsage(c, cap_ * T * sizeof(float), hostUse, false);
-		ioCtl_ = vku::makeBufUsage(c, cap_ * NL * 2 * C * sizeof(float), hostUse, false);
+		ioCtl_ = vku::makeBufUsage(c, cap_ * NL * 2 * C * sizeof(float), hostUse | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, false);
 		ioOut_ = vku::makeBufReadback(c, outFloats() * sizeof(float), hostUse);
 		void* m = nullptr;
 		VK(vkMapMemory(c.dev, paStage_.m, 0, paBytes_, 0, &m)); paStageMap_ = static_cast<char*>(m);
@@ -571,17 +574,16 @@ private:
 			std::vector<VkBufferCopy> rc;
 			for (uint32_t e = 0; e < n; e++) rc.push_back({e * T * sizeof(float), aaOff(inp_, e), T * sizeof(float)});
 			b.copyAsync(ioAudio_.b, aa_.buf.b, rc);
-			rc.clear();
-			for (uint32_t e = 0; e < n; e++)
-				for (int l = 0; l < NL; l++) {
-					const size_t src = (static_cast<size_t>(e) * NL + l) * 2 * c * sizeof(float);
-					rc.push_back({src, aaOff(L_[l].gm, e), c * sizeof(float)});
-					rc.push_back({src + c * sizeof(float), aaOff(L_[l].bt, e), c * sizeof(float)});
-				}
-			b.copyAsync(ioCtl_.b, aa_.buf.b, rc);
 		});
-		// x0 = rech * input, stored after the front pad
+		// x0 = rech * input, stored after the front pad; and the per-example FiLM gains and biases, from the upload
+		// buffer into the arena
 		g.push_back([=, this](Batch& b) {
+			const uint32_t ls = static_cast<uint32_t>((L_[1].gm.off - L_[0].gm.off) / sizeof(float));
+			b.dispatchAsync(shared().ctlScatter, {{ioCtl_.b, 0}, {aa_.buf.b, 0}},
+			                {n * NL * 2 * c, c, static_cast<uint32_t>(NL), as,
+			                 static_cast<uint32_t>(L_[0].gm.off / sizeof(float)),
+			                 static_cast<uint32_t>(L_[0].bt.off / sizeof(float)), ls},
+			                (n * NL * 2 * c + 63) / 64, 1);
 			b.dispatchAsync(shared().inputGain,
 			                {bind(aa_, inp_), bind(pa_, rech_), bindOff(aa_, sub(L_[0].x, padMax_ * c, T * c).off)},
 			                {T, c, as}, (T * c + 63) / 64, n);
