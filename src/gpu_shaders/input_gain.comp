@@ -6,7 +6,7 @@ layout(local_size_x = 64) in;
 layout(std430, binding = 0) readonly buffer In   { float inp[];  }; // [B][T] (stride as)
 layout(std430, binding = 1) readonly buffer Rech { float rech[]; }; // [C]
 layout(std430, binding = 2) writeonly buffer Out { uint x0[];   }; // [B][T][C] (stride as)
-layout(push_constant) uniform P { uint T; uint C; uint as; } p;
+layout(push_constant) uniform P { uint T; uint C; uint as; uint xo; /* elements added to x0 indices (offset alignment) */ } p;
 // one invocation per pair of elements
 void main() {
     uint f = gl_GlobalInvocationID.x * 2u;
@@ -17,8 +17,8 @@ void main() {
     vec2 v = vec2(rech[f % p.C] * inp[baseF + f / p.C], 0.0);
     if (f + 1u < n) {
         v.y = rech[(f + 1u) % p.C] * inp[baseF + (f + 1u) / p.C];
-        ST2(x0, base + f, v);
+        ST2(x0, base + p.xo + f, v);
     } else {
-        x0[base + f] = floatBitsToUint(v.x);
+        x0[base + p.xo + f] = floatBitsToUint(v.x);
     }
 }

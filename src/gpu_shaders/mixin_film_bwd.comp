@@ -41,6 +41,7 @@ layout(push_constant) uniform P {
     uint as;          // per-example stride of the activation arena (floats of the float32 layout)
     uint chunksPerEx;
     uint mixin;       // 1: da includes the mixin's gradient
+    uint dso;         // elements added to ds indices (the view is bound at the device's offset alignment)
 } p;
 
 const uint CP = (CS + 1u) / 2u;
@@ -71,7 +72,7 @@ void main() {
         const float g1 = two ? gm[baseF + i1] : 0.0, b1 = two ? bt[baseF + i1] : 0.0;
         for (uint r = lid / CP; r < rows; r += R) {
             const uint t = c0 + r, row = base + t * C, idx = row + i0;
-            vec2 da = two ? LD2(ds, idx) : vec2(LD(ds, idx), 0.0);
+            vec2 da = two ? LD2(ds, idx + p.dso) : vec2(LD(ds, idx + p.dso), 0.0);
             if (mixin) {
                 const vec2 dxv = two ? LD2(dx, idx) : vec2(LD(dx, idx), 0.0);
                 s[0] += dxv.x;

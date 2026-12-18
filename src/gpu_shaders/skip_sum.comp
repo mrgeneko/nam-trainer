@@ -16,6 +16,7 @@ layout(push_constant) uniform P {
     uint ls;    // stride between layers' activations (floats of the float32 layout)
     uint L;     // layers
     uint accumulate;
+    uint sko;   // elements added to sk indices (the view is bound at the device's offset alignment)
 } p;
 
 void main() {
@@ -25,7 +26,8 @@ void main() {
     const uint base = gl_WorkGroupID.y * p.as * sc + idx, lstride = p.ls * sc;
     const bool two = idx + 1u < p.count;
     vec2 s = vec2(0.0);
-    if (p.accumulate != 0u) s = two ? LD2(sk, base) : vec2(LD(sk, base), 0.0);
+    const uint sb = base + p.sko;
+    if (p.accumulate != 0u) s = two ? LD2(sk, sb) : vec2(LD(sk, sb), 0.0);
     for (uint l = 0; l < p.L; l++) s += two ? LD2(a, base + l * lstride) : vec2(LD(a, base + l * lstride), 0.0);
-    if (two) ST2(sk, base, s) else sk[base] = floatBitsToUint(s.x);
+    if (two) ST2(sk, sb, s) else sk[sb] = floatBitsToUint(s.x);
 }

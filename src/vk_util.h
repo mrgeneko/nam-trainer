@@ -2,6 +2,7 @@
 #pragma once
 #include <vulkan/vulkan.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -28,6 +29,7 @@ struct Ctx {
 	VkCommandPool pool{};
 	VkDescriptorPool dpool{};
 	VkPhysicalDeviceMemoryProperties mem{};
+	VkDeviceSize storageAlign = 256; // minStorageBufferOffsetAlignment of the device (at most 256 by the specification)
 	std::vector<VkCommandBuffer> spare;
 };
 
@@ -95,6 +97,13 @@ inline void init(Ctx& c) {
 	    !(sgp.supportedOperations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) || sgp.subgroupSize < 8)
 		throw std::runtime_error(std::string(props.deviceName) +
 		                         ": needs Vulkan 1.2 with subgroup arithmetic in compute shaders, subgroups of 8+ lanes");
+	c.storageAlign = std::max<VkDeviceSize>(1, props.limits.minStorageBufferOffsetAlignment);
+	// PNAM_GPU_STORAGE_ALIGN=N (a power of two up to 256) raises it, to run the offset-shift path on a device whose own
+	// limit is smaller (the tests do)
+	if (const char* e = std::getenv("PNAM_GPU_STORAGE_ALIGN")) {
+		const unsigned long v = std::strtoul(e, nullptr, 10);
+		if (v >= 1 && v <= 256 && (v & (v - 1)) == 0) c.storageAlign = std::max<VkDeviceSize>(c.storageAlign, v);
+	}
 	vkGetPhysicalDeviceMemoryProperties(phys, &c.mem);
 	uint32_t nq = 0;
 	vkGetPhysicalDeviceQueueFamilyProperties(phys, &nq, nullptr);
