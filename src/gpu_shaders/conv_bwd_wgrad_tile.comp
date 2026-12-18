@@ -1,0 +1,91 @@
+#version 450
+// Weight-gradient partial sums, register-blocked. One workgroup per (chunk of samples of one example, block of
+// NCw "combos"); a combo is one input channel j, a block of up to IB output channels i and a block of up to KB taps:
+//   part[chunk][(k*C+j)*C+i] = sum over the chunk's samples t of d[t][i] * x[t + k*dil][j]
+// The NCw combos of a workgroup each have G = 256/NCw threads, which split the chunk's samples between them; each
+// thread keeps its combo's KB*IB sums in registers, reading d and x straight from memory (neighbouring lanes read
+// neighbouring channels of the same or the next sample). The G partial sums are added in shared memory at the end.
+// conv_bwd_wgrad_reduce.comp then adds the chunks. Any C; K up to KBM * (number of tap blocks).
+layout(local_size_x = 256) in;
+const uint IB = 8;  // output channels per thread
+const uint KBM = 6; // taps per thread, at most
+const uint SL = 8;  // accumulator slots combined per round of the final sum
+
+layout(std430, binding = 0) readonly buffer D    { float d[];    }; // [n][C] per example (stride as)
+layout(std430, binding = 1) readonly buffer X    { float x[];    }; // [n + pad][C] per example
+layout(std430, binding = 2) writeonly buffer Part { float part[]; }; // [nChunks][K*C*C]
+
+layout(push_constant) uniform P {
+    uint n;            // samples per example
+    uint dil;
+    uint K;
+    uint C;
+    uint as;           // per-example stride of the activation arena (floats)
+    uint chunksPerEx;  // chunks per example; a chunk is ceil(n / chunksPerEx) samples
+    uint KB;           // taps per tap block (<= KBM)
+    uint NCw;          // combos per workgroup (<= 256)
+} p;
+
+shared float red[SL * 256];
+
+void main() {
+    const uint C = p.C, lid = gl_LocalInvocationID.x;
+    const uint ch = gl_WorkGroupID.x;
+    const uint b = ch / p.chunksPerEx, cIdx = ch % p.chunksPerEx;
+    const uint CH = (p.n + p.chunksPerEx - 1) / p.chunksPerEx;
+    const uint r0 = cIdx * CH, r1 = min(p.n, r0 + CH);
+    const uint base = b * p.as;
+    const uint IBn = (C + IB - 1) / IB, KBn = (p.K + p.KB - 1) / p.KB;
+    const uint NCw = p.NCw, G = 256 / NCw;
+    const uint cl = lid % NCw, g = lid / NCw;
+    const uint combo = gl_WorkGroupID.y * NCw + cl;
+    const bool live = g < G && combo < C * IBn * KBn;
+    // j varies fastest, so that neighbouring lanes read neighbouring channels of x
+    const uint j = combo % C, ib = (combo / C) % IBn, kb = combo / (C * IBn);
+    const uint i0 = ib * IB, k0 = kb * p.KB;
+    const uint ni = live ? min(IB, C - i0) : 0u;
+    const uint nk = live ? min(p.KB, p.K - k0) : 0u;
+
+    float acc[KBM][IB];
+    for (uint kk = 0; kk < KBM; kk++)
+        for (uint ii = 0; ii < IB; ii++) acc[kk][ii] = 0.0;
+    if (live) {
+        for (uint r = r0 + g; r < r1; r += G) {
+            float dv[IB];
+            for (uint ii = 0; ii < IB; ii++) dv[ii] = ii < ni ? d[base + r * C + i0 + ii] : 0.0;
+            for (uint kk = 0; kk < KBM; kk++) {
+                if (kk < nk) {
+                    const float xv = x[base + (r + (k0 + kk) * p.dil) * C + j];
+                    for (uint ii = 0; ii < IB; ii++) acc[kk][ii] += xv * dv[ii];
+                }
+            }
+        }
+    }
+    // Add the G threads' sums of each combo. The used slots (kk < KB, ii < min(IB, C): the same for the whole
+    // workgroup) go through shared memory SL at a time: every thread stores SL of its sums, then task t (threads take
+    // tasks in turn) sums slot t / NCw of combo t % NCw over its G threads and writes it out.
+    const uint W = p.K * C * C;
+    const uint IBu = min(IB, C), nSlots = p.KB * IBu;
+    for (uint round = 0; round * SL < nSlots; round++) {
+        for (uint kk = 0; kk < KBM; kk++)
+            for (uint ii = 0; ii < IB; ii++) {
+                const uint sl = kk * IBu + ii;
+                if (kk < p.KB && ii < IBu && sl / SL == round) red[(sl % SL) * 256 + lid] = acc[kk][ii];
+            }
+        barrier();
+        for (uint t = lid; t < SL * NCw; t += 256) {
+            const uint s = t / NCw, c2 = t % NCw, sl = round * SL + s;
+            // combo c2's indices (not this thread's own combo)
+            const uint co = gl_WorkGroupID.y * NCw + c2;
+            const uint j2 = co % C, ib2 = (co / C) % IBn, kb2 = co / (C * IBn);
+            const uint kk = sl / IBu, ii = sl % IBu;
+            const uint k = kb2 * p.KB + kk, i = ib2 * IB + ii;
+            if (sl < nSlots && co < C * IBn * KBn && k < p.K && i < C) {
+                float sum = 0.0;
+                for (uint q = 0; q < G; q++) sum += red[s * 256 + q * NCw + c2];
+                part[ch * W + k * C * C + j2 * C + i] = sum;
+            }
+        }
+        barrier();
+    }
+}

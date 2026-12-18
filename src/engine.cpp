@@ -89,6 +89,16 @@ Tier& Engine::batchTier(int i, long T, long B) {
 	return *slot.tier;
 }
 
+void Engine::gpuForward(int i, const float* w, long B, long N, const float* audio, const float* knobs, float* y) {
+	const long P = lo_[i].P;
+	const auto it = batchTiers_.find({i, N});
+	const long chunk = it != batchTiers_.end() && it->second.tier ? it->second.cap : GPU_FORWARD_CHUNK;
+	for (long s = 0; s < B; s += chunk) {
+		const long m = std::min(chunk, B - s);
+		batchTier(i, N, m).forwardBatch(m, w, audio + s * N, knobs + s * P, P, y + s * N);
+	}
+}
+
 Tier& Engine::tier(Worker& wk, int i, long T) {
 	auto& slot = wk.tiers[{i, T}];
 	if (!slot) slot = makeEngineTier(gpu_, lo_[i], static_cast<size_t>(T));
@@ -179,12 +189,25 @@ EvalResult Engine::evaluate(const std::vector<std::vector<float>>& w, const Batc
 	rawMean /= b.B;
 	const int NT = static_cast<int>(lo_.size()), P = lo_[0].P;
 	std::vector<double> loss(static_cast<size_t>(NT) * b.B, 0), esr(loss), sse(loss);
+	const long N = b.lead + b.T;
+	// GPU: every tier's outputs first, batched; the CPU runs each example's forward in its task below
+	std::vector<std::vector<float>> ys(gpu_ ? NT : 0);
+	for (int i = 0; i < static_cast<int>(ys.size()); i++) {
+		ys[i].resize(static_cast<size_t>(b.B) * N);
+		gpuForward(i, w[i].data(), b.B, N, b.audio.data(), b.knobs.data(), ys[i].data());
+	}
 	parallel(static_cast<long>(NT) * b.B, [&](Worker& wk, long task) {
 		const int i = static_cast<int>(task / b.B);
 		const long e = task % b.B;
-		std::vector<float> all(b.lead + b.T);
-		tier(wk, i, b.lead + b.T).forward(w[i].data(), b.input(e), &b.knobs[e * P], all.data());
-		const float* y = all.data() + b.lead;
+		std::vector<float> all;
+		const float* y;
+		if (gpu_) {
+			y = &ys[i][e * N] + b.lead;
+		} else {
+			all.resize(N);
+			tier(wk, i, N).forward(w[i].data(), b.input(e), &b.knobs[e * P], all.data());
+			y = all.data() + b.lead;
+		}
 		loss[task] = wk.loss.eval(cfg, y, b.T, targets[e], me, b.B, nullptr);
 		double num = 0;
 		for (long t = 0; t < b.T; t++) {
@@ -212,6 +235,13 @@ EvalResult Engine::evaluate(const std::vector<std::vector<float>>& w, const Batc
 void Engine::forward(int i, const std::vector<float>& w, const Batch& b, std::vector<float>& out) {
 	const int P = lo_[i].P;
 	out.resize(static_cast<size_t>(b.B) * b.T);
+	if (gpu_) {
+		const long N = b.lead + b.T;
+		std::vector<float> all(static_cast<size_t>(b.B) * N);
+		gpuForward(i, w.data(), b.B, N, b.audio.data(), b.knobs.data(), all.data());
+		for (long e = 0; e < b.B; e++) std::copy(&all[e * N] + b.lead, &all[e * N] + N, &out[e * b.T]);
+		return;
+	}
 	parallel(b.B, [&](Worker& wk, long e) {
 		std::vector<float> all(b.lead + b.T);
 		tier(wk, i, b.lead + b.T).forward(w.data(), b.input(e), &b.knobs[e * P], all.data());
@@ -226,25 +256,40 @@ std::vector<float> Engine::render(int i, const std::vector<float>& w, const std:
 	const long block = 32768, len = hist + block;
 	std::vector<float> out(n);
 	const long blocks = (n + block - 1) / block;
-	parallel(blocks, [&](Worker& wk, long k) {
-		const long start = k * block;           // first output sample of this block
-		const long from = start - hist;         // may be negative: zeros, as in a single causal pass
-		std::vector<float> x(len, 0.f), y(len);
+	// Block k's input, written to x[0, len); returns the input position of x[0], so that out[t] = y[t - offset].
+	// Blocks whose history reaches before the signal must start from the true zero state, which differs from feeding
+	// zeros through the biases: those run from sample 0 instead.
+	auto blockInput = [&](long k, float* x) -> long {
+		const long start = k * block;   // first output sample of this block
+		const long from = start - hist; // may be negative
+		const long offset = from < 0 ? 0 : from;
 		for (long t = 0; t < len; t++) {
-			const long s = from + t;
-			if (s >= 0 && s < n) x[t] = audio[s];
+			const long s = offset + t;
+			x[t] = s < n ? audio[s] : 0.f;
 		}
-		// Blocks whose history reaches before the signal must start from the true zero state, which differs
-		// from feeding zeros through the biases. Run those from sample 0 instead.
-		if (from < 0) {
-			std::fill(x.begin(), x.end(), 0.f);
-			for (long t = 0; t < std::min(len, n); t++) x[t] = audio[t];
-			tier(wk, i, len).forward(w.data(), x.data(), knobs.data(), y.data());
-			for (long t = start; t < std::min(n, start + block); t++) out[t] = y[t];
-		} else {
-			tier(wk, i, len).forward(w.data(), x.data(), knobs.data(), y.data());
-			for (long t = start; t < std::min(n, start + block); t++) out[t] = y[t - from];
+		return offset;
+	};
+	auto blockOutput = [&](long k, long offset, const float* y) {
+		for (long t = k * block; t < std::min(n, (k + 1) * block); t++) out[t] = y[t - offset];
+	};
+	if (gpu_) {
+		// all blocks batched; every block uses the same knobs
+		const long P = lo_[i].P;
+		std::vector<float> X(static_cast<size_t>(blocks) * len), Y(X.size()), K(static_cast<size_t>(blocks) * P);
+		std::vector<long> offsets(blocks);
+		for (long k = 0; k < blocks; k++) {
+			offsets[k] = blockInput(k, &X[k * len]);
+			std::copy(knobs.begin(), knobs.begin() + P, &K[k * P]);
 		}
+		gpuForward(i, w.data(), blocks, len, X.data(), K.data(), Y.data());
+		for (long k = 0; k < blocks; k++) blockOutput(k, offsets[k], &Y[k * len]);
+		return out;
+	}
+	parallel(blocks, [&](Worker& wk, long k) {
+		std::vector<float> x(len), y(len);
+		const long offset = blockInput(k, x.data());
+		tier(wk, i, len).forward(w.data(), x.data(), knobs.data(), y.data());
+		blockOutput(k, offset, y.data());
 	});
 	return out;
 }

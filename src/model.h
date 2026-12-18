@@ -56,6 +56,12 @@ public:
 	// forward + backward; adds d(loss)/d(weights) into grad (export order); y (optional) receives the output
 	virtual double step(const float* weights, const float* audio, const float* knobs, const LossFn& loss,
 	                    float* grad, float* y) = 0;
+	// Batched forward over B examples of length(): example e has audio[e*length()] and knobs[e*P], and its output goes
+	// to y[e*length()]. The default runs the examples one at a time; the GPU tier runs them together.
+	virtual void forwardBatch(long B, const float* weights, const float* audio, const float* knobs, long P, float* y) {
+		const long N = static_cast<long>(length());
+		for (long e = 0; e < B; e++) forward(weights, audio + e * N, knobs + e * P, y + e * N);
+	}
 	// Batched forward + backward over B examples of length(): example e has audio[e*length()] and knobs[e*P].
 	// loss(y, dy) is called once with every example's output; grad accumulates over the batch. The default runs the
 	// examples one at a time (forward, the batch loss, then each step replaying its dy); the GPU tier runs them
