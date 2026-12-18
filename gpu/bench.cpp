@@ -41,7 +41,7 @@ int main() {
 	std::vector<float> audioB(B * T), knobsB(B * lo.P), gB(lo.total);
 	for (auto& v : audioB) v = 0.5f * U(rng);
 	for (auto& v : knobsB) v = 0.5f + 0.5f * U(rng);
-	auto lossB = [&](long e, const float* yy, float* dy) { double s = 0; for (size_t t = 0; t < T; t++) { float d = yy[t] - tgt[t]; s += d * d; dy[t] = 2.f * d / T; } return s / T + 0 * e; };
+	auto lossB = [&](const float* yy, float* dy) { for (long e = 0; e < B; e++) for (size_t t = 0; t < T; t++) { float d = yy[e * T + t] - tgt[t]; dy[e * T + t] = 2.f * d / T; } };
 	gpuB->stepBatch(B, w.data(), audioB.data(), knobsB.data(), lo.P, lossB, gB.data());
 	double bestB = 1e9;
 	for (int i = 0; i < 3; i++) {
