@@ -1,0 +1,50 @@
+#version 450
+// Fused layer forward for B examples (group y = example): the dilated causal convolution (as conv_fwd.comp), then
+// the FiLM epilogue (as film_fwd.comp) on the same element:
+//   hpre = conv + mix*in;  a = leaky(bound(hpre*gm + bt));  sk += a
+// Saves the separate FiLM dispatch and one read and write of hpre per layer.
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 0) readonly buffer X    { float x[];    }; // [n + pad][C] per example (history)
+layout(std430, binding = 1) readonly buffer W    { float w[];    }; // [K][C][C]  (k, j, i)
+layout(std430, binding = 2) readonly buffer Bias { float bias[]; }; // [C]
+layout(std430, binding = 3) writeonly buffer Hpre { float hpre[]; }; // [n][C] per example: h
+layout(std430, binding = 4) readonly buffer In   { float inp[];  }; // [n] per example: layer input audio
+layout(std430, binding = 5) readonly buffer Gm   { float gm[];   }; // [C] per example
+layout(std430, binding = 6) readonly buffer Bt   { float bt[];   }; // [C] per example
+layout(std430, binding = 7) readonly buffer Mix  { float mix[];  }; // [C] shared
+layout(std430, binding = 8) writeonly buffer A   { float a[];    }; // [n][C] per example
+layout(std430, binding = 9) buffer Sk           { float sk[];   }; // [n][C] per example: skip accumulator
+
+layout(push_constant) uniform P {
+    uint n;
+    uint dil;
+    uint K;
+    uint C;
+    uint as;
+    float ab;
+} p;
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    uint total = p.n * p.C;
+    if (idx >= total) return;
+    uint base = gl_WorkGroupID.y * p.as;
+    uint t = idx / p.C;
+    uint i = idx % p.C;
+    float acc = bias[i];
+    for (uint k = 0; k < p.K; k++) {
+        uint xrow = base + (t + k * p.dil) * p.C;
+        uint wbase = k * p.C * p.C + i;
+        for (uint j = 0; j < p.C; j++) {
+            acc += w[wbase + j * p.C] * x[xrow + j];
+        }
+    }
+    float h = acc + mix[i] * inp[base + t];
+    hpre[base + idx] = h;
+    float v = h * gm[base + i] + bt[base + i];
+    if (p.ab > 0.0) v = p.ab * tanh(v / p.ab);
+    v = v < 0.0 ? 0.01 * v : v;
+    a[base + idx] = v;
+    sk[base + idx] += v;
+}

@@ -1,0 +1,13 @@
+#version 450
+// x0[b][t][j] = rech[j] * in[b][t]. Group y = example b; arena rows of example b start at b*as floats.
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer In   { float inp[];  }; // [B][T] (stride as)
+layout(std430, binding = 1) readonly buffer Rech { float rech[]; }; // [C]
+layout(std430, binding = 2) writeonly buffer Out { float x0[];   }; // [B][T][C] (stride as)
+layout(push_constant) uniform P { uint T; uint C; uint as; } p;
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= p.T * p.C) return;
+    uint base = gl_WorkGroupID.y * p.as;
+    x0[base + idx] = rech[idx % p.C] * inp[base + idx / p.C];
+}

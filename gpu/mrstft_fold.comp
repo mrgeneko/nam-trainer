@@ -1,0 +1,40 @@
+#version 450
+// Overlap-add of the windowed frame gradients (gather per padded sample), then fold of the reflect padding back onto
+// the signal, accumulating into grad. Matches the gpad_ handling at the end of LossWork::eval.
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer FOut { float frameOut[]; }; // [B][F][N]
+layout(std430, binding = 1) buffer Grad         { float grad[];      }; // [B][T], accumulated
+
+layout(push_constant) uniform P {
+    uint T;
+    uint B;
+    uint F;
+    uint N;
+    uint HOP;
+    uint H;
+} p;
+
+// padded-domain gradient at index j for example b
+float gpad(uint b, uint j) {
+    float s = 0.0;
+    uint fhi = min(p.F - 1, j / p.HOP);
+    uint flo = j >= p.N ? (j - p.N) / p.HOP + 1 : 0;
+    for (uint f = flo; f <= fhi; f++) {
+        s += frameOut[(b * p.F + f) * p.N + (j - f * p.HOP)];
+    }
+    return s;
+}
+
+void main() {
+    uint id = gl_GlobalInvocationID.x;
+    uint b = id / p.T;
+    uint g = id % p.T;
+    if (b >= p.B) return;
+    float v = gpad(b, p.H + g);                       // grad[i] += gpad[H+i]
+    if (g >= 1 && g <= p.H) v += gpad(b, p.H - g);    // grad[H-i] += gpad[i], i < H
+    if (g + 2 <= p.T) {
+        uint i = p.T - 2 - g;                         // grad[T-2-i] += gpad[H+T+i], i < H
+        if (i < p.H) v += gpad(b, p.H + p.T + i);
+    }
+    grad[b * p.T + g] += v;
+}

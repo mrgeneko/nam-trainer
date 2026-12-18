@@ -1,0 +1,36 @@
+#version 450
+// Dilated causal convolution forward, one invocation per output element, for B examples (group y = example).
+//   out[t][i] = bias[i] + sum_k sum_j W[k][j][i] * x[t + k*dil][j]
+// x holds the history already (x[0] is the first sample of the padded input). Same as kern.h conv().
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 0) readonly buffer X    { float x[];    }; // [n + pad][C] per example
+layout(std430, binding = 1) readonly buffer W    { float w[];    }; // [K][C][C]  (k, j, i)
+layout(std430, binding = 2) readonly buffer Bias { float bias[]; }; // [C]
+layout(std430, binding = 3) writeonly buffer Out { float out_[]; }; // [n][C] per example
+
+layout(push_constant) uniform P {
+    uint n;   // output samples
+    uint dil; // dilation
+    uint K;   // taps
+    uint C;   // channels
+    uint as;  // per-example stride of the activation arena (floats)
+} p;
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    uint total = p.n * p.C;
+    if (idx >= total) return;
+    uint base = gl_WorkGroupID.y * p.as;
+    uint t = idx / p.C;
+    uint i = idx % p.C;
+    float acc = bias[i];
+    for (uint k = 0; k < p.K; k++) {
+        uint xrow = base + (t + k * p.dil) * p.C;
+        uint wbase = k * p.C * p.C + i;
+        for (uint j = 0; j < p.C; j++) {
+            acc += w[wbase + j * p.C] * x[xrow + j];
+        }
+    }
+    out_[base + idx] = acc;
+}

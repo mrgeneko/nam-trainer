@@ -1,0 +1,24 @@
+#version 450
+// FiLM activation recomputed from the saved pre-activation (tier_interleaved.inc reAct):
+//   v = hpre*gamma + beta;  if AB>0: v = AB*tanh(v/AB);  a = leaky(v, 0.01)
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 0) readonly buffer Hpre { float hpre[]; }; // [n][C]
+layout(std430, binding = 1) readonly buffer Gm   { float gm[];   }; // [C]
+layout(std430, binding = 2) readonly buffer Bt   { float bt[];   }; // [C]
+layout(std430, binding = 3) writeonly buffer A   { float a[];    }; // [n][C]
+
+layout(push_constant) uniform P {
+    uint n;
+    uint C;
+    float ab;
+} p;
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= p.n * p.C) return;
+    uint c = idx % p.C;
+    float v = hpre[idx] * gm[c] + bt[c];
+    if (p.ab > 0.0) v = p.ab * tanh(v / p.ab);
+    a[idx] = v < 0.0 ? 0.01 * v : v;
+}

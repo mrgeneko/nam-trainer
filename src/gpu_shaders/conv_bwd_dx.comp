@@ -1,0 +1,35 @@
+#version 450
+// Backward convolution, input gradient, for B examples (group y = example). Uses the transposed weights wt
+// (wt[(k*C+i)*C+j] = wf[((K-1-k)*C+j)*C+i], built on the host), accumulated onto dx:
+//   dx[t][j] = init[t][j] + sum_k sum_i wt[k][i][j] * dh[t + k*dil][i]
+// init and out are the same buffer: each invocation reads and writes only its own element.
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 0) readonly buffer Dh  { float dh[];  }; // [n + pad][C] per example
+layout(std430, binding = 1) readonly buffer Wt  { float wt[];  }; // [K][C][C] (k, i, j)
+layout(std430, binding = 2) buffer Dx          { float dx[];  }; // [n][C] per example: in init, out result
+
+layout(push_constant) uniform P {
+    uint n;
+    uint dil;
+    uint K;
+    uint C;
+    uint as;
+} p;
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= p.n * p.C) return;
+    uint base = gl_WorkGroupID.y * p.as;
+    uint t = idx / p.C;
+    uint j = idx % p.C;
+    float acc = dx[base + idx];
+    for (uint k = 0; k < p.K; k++) {
+        uint drow = base + (t + k * p.dil) * p.C;
+        uint wbase = k * p.C * p.C + j;
+        for (uint i = 0; i < p.C; i++) {
+            acc += wt[wbase + i * p.C] * dh[drow + i];
+        }
+    }
+    dx[base + idx] = acc;
+}

@@ -42,6 +42,7 @@ struct Layout {
 
 // Given the model output y[0..T), returns the example's loss; if dy is non-null writes d(loss)/dy.
 using LossFn = std::function<double(const float* y, float* dy)>;
+using BatchLossFn = std::function<double(long e, const float* y, float* dy)>;
 
 // Per-thread working state of one tier for a fixed segment length. Zero history before the segment.
 class Tier {
@@ -53,6 +54,15 @@ public:
 	// forward + backward; adds d(loss)/d(weights) into grad (export order); y (optional) receives the output
 	virtual double step(const float* weights, const float* audio, const float* knobs, const LossFn& loss,
 	                    float* grad, float* y) = 0;
+	// Batched forward + backward over B examples of length(): example e has audio[e*length()] and knobs[e*P].
+	// loss(e, y, dy) gives example e's loss and its output gradient; grad accumulates over the batch. The default
+	// runs the examples one at a time; the GPU tier runs them together.
+	virtual void stepBatch(long B, const float* weights, const float* audio, const float* knobs, long P,
+	                       const BatchLossFn& loss, float* grad) {
+		for (long e = 0; e < B; e++)
+			step(weights, audio + e * static_cast<long>(length()), knobs + e * P,
+			     [&](const float* y, float* dy) { return loss(e, y, dy); }, grad, nullptr);
+	}
 };
 
 // 1 to MAX_CHANNELS channels; 4, 8, 16 and 32 use the kernels at their own width

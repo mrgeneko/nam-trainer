@@ -98,8 +98,10 @@ Options parseOptions(const std::vector<std::string>& args) {
 	lng("--seed", o.seed);
 	dbl("--clip-norm", o.clipNorm);
 	lng("--threads", o.threads);
-	valued["--device"] = [](const std::string& v) {
-		if (v != "cpu" && v != "auto") throw std::runtime_error("--device " + v + ": this trainer runs on the CPU only");
+	valued["--device"] = [&o](const std::string& v) {
+		if (v != "cpu" && v != "auto" && v != "vulkan")
+			throw std::runtime_error("--device " + v + ": use cpu, auto or vulkan");
+		o.device = v == "auto" ? "cpu" : v;
 	};
 	valued["--amp"] = [](const std::string& v) {
 		if (v != "off") throw std::runtime_error("--amp " + v + ": mixed precision is not implemented");
@@ -300,7 +302,7 @@ std::string usageText() {
 	       "  --gamma-bound G (0=off; G<0 positive-only)  --beta-bound B (0)  --act-bound S (0)   soft bounds, export schema 4\n"
 	       "  --rollback-factor (0=off) --rollback-lr-scale (0.5) --rollback-every (25) --rollback-patience (1)\n"
 	       "  --rollback-lr-recover (0)  --max-rollbacks (5)  --skip-param-sensitivity  --skip-per-combo-esr\n"
-	       "  --device cpu|auto  --amp off  (only these values)\n"
+	       "  --device cpu|auto|vulkan (vulkan: build with -DPNAM_GPU=ON)  --amp off  (only these values)\n"
 	       "Static (single-setting) model:\n"
 	       "  --static   --dataset DIR holds input.wav (or sweep.wav) and target.wav, optional config.json (name, gear_*);\n"
 	       "             trains with no knobs; one width writes a plain WaveNet .nam, several (default 3,8) a\n"
