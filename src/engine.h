@@ -77,6 +77,10 @@ private:
 	void loop(Worker& wk);
 	Tier& tier(Worker& wk, int i, long T);
 	Tier& batchTier(int i, long T, long B);
+	// GPU: forward of tier i over B examples of length N (audio[e*N], knobs[e*P]) into y[e*N], in chunks no larger
+	// than the batch tier already allocated for that length (or GPU_FORWARD_CHUNK if there is none yet)
+	void gpuForward(int i, const float* w, long B, long N, const float* audio, const float* knobs, float* y);
+	static constexpr long GPU_FORWARD_CHUNK = 16;
 	std::vector<Target> prepare(const Batch& b, const LossConfig& cfg);
 };
 

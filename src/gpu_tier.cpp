@@ -23,7 +23,8 @@ namespace {
 
 constexpr int HK = HEAD_KERNEL;
 constexpr size_t ALIGN = 256; // byte alignment of every sub-range (storage buffer offset alignment)
-constexpr uint32_t WG_CHUNK = 128; // samples per weight-gradient chunk (conv_bwd_wgrad_part.comp: CH)
+constexpr uint32_t WG_CHUNK = 128;   // samples per chunk of the mixin bias and input gain partials (their CH)
+constexpr uint32_t WT_CHUNK = 1024;  // samples per chunk of the weight-gradient partials (conv_bwd_wgrad_tile; 512-1024 fastest)
 using Push = std::array<uint32_t, 8>;
 
 uint32_t FB(float f) {
@@ -43,7 +44,7 @@ int padMaxOf() {
 struct Shared {
 	vku::Ctx ctx;
 	std::mutex mu;
-	vku::Pipe convFilm, convRes, convBwdDx, wgradPart[3], wgradReduce, filmBwd, mixinBgPart, gainGradPart, headFwd, headDskip, headReduce,
+	vku::Pipe convFilm, convRes, convBwdDx, wgradTile, wgradReduce, filmBwd, mixinBgPart, gainGradPart, headFwd, headDskip, headReduce,
 	    inputGain;
 };
 
@@ -66,8 +67,7 @@ Shared& shared() {
 		sh->convFilm = vku::makePipe(c, shaderPath("conv_film_fwd.spv").c_str(), 10, PUSH_BYTES);
 		sh->convRes = vku::makePipe(c, shaderPath("conv_res_fwd.spv").c_str(), 5, PUSH_BYTES);
 		sh->convBwdDx = vku::makePipe(c, shaderPath("conv_bwd_dx.spv").c_str(), 4, PUSH_BYTES);
-		for (int v = 0; v < 3; v++) // tile sizes 8, 16, 32 channels
-			sh->wgradPart[v] = vku::makePipe(c, shaderPath(("conv_bwd_wgrad_part" + std::to_string(8 << v) + ".spv").c_str()).c_str(), 3, PUSH_BYTES);
+		sh->wgradTile = vku::makePipe(c, shaderPath("conv_bwd_wgrad_tile.spv").c_str(), 3, PUSH_BYTES);
 		sh->wgradReduce = vku::makePipe(c, shaderPath("conv_bwd_wgrad_reduce.spv").c_str(), 2, PUSH_BYTES);
 		sh->filmBwd = vku::makePipe(c, shaderPath("film_bwd.spv").c_str(), 10, PUSH_BYTES);
 		sh->mixinBgPart = vku::makePipe(c, shaderPath("mixin_bias_part.spv").c_str(), 2, PUSH_BYTES);
@@ -128,7 +128,33 @@ public:
 		sync();
 	}
 	void sync() { barrier(); }
+	// dispatch, then a barrier: the next command sees its writes
 	void dispatch(const vku::Pipe& p, const std::vector<Bind>& binds, const Push& push, uint32_t gx, uint32_t gy) {
+		record(p, binds, push, gx, gy);
+		barrier();
+	}
+	// dispatch without a barrier, so it can overlap with the commands around it: use only for a group of dispatches
+	// that neither read what another one in the group writes nor write the same memory, and end the group with sync()
+	void dispatchAsync(const vku::Pipe& p, const std::vector<Bind>& binds, const Push& push, uint32_t gx, uint32_t gy) {
+		record(p, binds, push, gx, gy);
+	}
+	// ends, submits and waits; afterwards the results can be read
+	void run() {
+		VK(vkEndCommandBuffer(cb_));
+		VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+		VkFence fence;
+		VK(vkCreateFence(c_.dev, &fi, nullptr, &fence));
+		VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+		si.commandBufferCount = 1;
+		si.pCommandBuffers = &cb_;
+		VK(vkQueueSubmit(c_.queue, 1, &si, fence));
+		VK(vkWaitForFences(c_.dev, 1, &fence, VK_TRUE, UINT64_MAX));
+		vkDestroyFence(c_.dev, fence, nullptr);
+		vkFreeCommandBuffers(c_.dev, c_.pool, 1, &cb_);
+	}
+
+private:
+	void record(const vku::Pipe& p, const std::vector<Bind>& binds, const Push& push, uint32_t gx, uint32_t gy) {
 		VkDescriptorSetAllocateInfo dsa{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
 		dsa.descriptorPool = c_.dpool;
 		dsa.descriptorSetCount = 1;
@@ -151,24 +177,7 @@ public:
 		vkCmdBindDescriptorSets(cb_, VK_PIPELINE_BIND_POINT_COMPUTE, p.pl, 0, 1, &ds, 0, nullptr);
 		vkCmdPushConstants(cb_, p.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, PUSH_BYTES, push.data());
 		vkCmdDispatch(cb_, gx, gy, 1);
-		barrier();
 	}
-	// ends, submits and waits; afterwards the results can be read
-	void run() {
-		VK(vkEndCommandBuffer(cb_));
-		VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-		VkFence fence;
-		VK(vkCreateFence(c_.dev, &fi, nullptr, &fence));
-		VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
-		si.commandBufferCount = 1;
-		si.pCommandBuffers = &cb_;
-		VK(vkQueueSubmit(c_.queue, 1, &si, fence));
-		VK(vkWaitForFences(c_.dev, 1, &fence, VK_TRUE, UINT64_MAX));
-		vkDestroyFence(c_.dev, fence, nullptr);
-		vkFreeCommandBuffers(c_.dev, c_.pool, 1, &cb_);
-	}
-
-private:
 	void barrier() {
 		VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
 		mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
@@ -235,6 +244,11 @@ public:
 		return loss;
 	}
 
+	void forwardBatch(long B, const float* w, const float* audio, const float* knobs, long P, float* y) override {
+		if (P != P_) throw std::runtime_error("gpu tier: knob count mismatch");
+		runBatch(B, w, audio, knobs, nullptr, nullptr, y);
+	}
+
 	void stepBatch(long B, const float* w, const float* audio, const float* knobs, long P, const BatchLossFn& loss,
 	               float* grad) override {
 		if (P != P_) throw std::runtime_error("gpu tier: knob count mismatch");
@@ -260,7 +274,9 @@ private:
 	uint32_t as_ = 0; // per-example stride of the activation arena, floats
 	size_t paBytes_ = 0, aaBytesOne_ = 0;
 
-	Arena pa_, aa_, wsA_;                           // device-local; wsA_: weight-gradient partial sums
+	// device-local. Chunk partial sums, one buffer per gradient that can be in flight at the same time:
+	// wsA_ the dilated convolution's weights, wsM_ the mixin's weights, wsB_ the mixin bias and the input gain
+	Arena pa_, aa_, wsA_, wsM_, wsB_;
 	vku::Buf paStage_, ioAudio_, ioCtl_, ioDy_, ioOut_; // host-visible staging and I/O
 	char *paStageMap_ = nullptr, *ioAudioMap_ = nullptr, *ioCtlMap_ = nullptr, *ioDyMap_ = nullptr, *ioOutMap_ = nullptr;
 	std::vector<float> paHost_; // host image of the parameter arena (weights)
@@ -338,8 +354,10 @@ private:
 		aa_.buf = vku::makeBufUsage(c, aaBytesOne_ * cap_, devUse, true);
 		int maxK = 0;
 		for (int i = 0; i < NL; i++) maxK = std::max(maxK, KERNEL[i]);
-		const size_t chunksMax = cap_ * ((T_ + WG_CHUNK - 1) / WG_CHUNK);
-		wsA_.buf = vku::makeBufUsage(c, chunksMax * maxK * c_ * c_ * sizeof(float), devUse, true);
+		const size_t chunksMax = cap_ * ((T_ + WG_CHUNK - 1) / WG_CHUNK), wChunksMax = cap_ * ((T_ + WT_CHUNK - 1) / WT_CHUNK);
+		wsA_.buf = vku::makeBufUsage(c, wChunksMax * maxK * c_ * c_ * sizeof(float), devUse, true);
+		wsM_.buf = vku::makeBufUsage(c, wChunksMax * c_ * c_ * sizeof(float), devUse, true);
+		wsB_.buf = vku::makeBufUsage(c, chunksMax * c_ * sizeof(float), devUse, true);
 		paHost_.assign(paBytes_ / sizeof(float), 0.f);
 		paStage_ = vku::makeBufUsage(c, paBytes_, hostUse, false);
 		const size_t T = T_, C = c_;
@@ -465,7 +483,7 @@ private:
 			backwardBatch(n);
 			finishGradient(n, grad);
 		}
-		if (y) std::memcpy(y, yOut_.data(), T * sizeof(float));
+		if (y) std::memcpy(y, yOut_.data(), n * T * sizeof(float));
 	}
 
 	void forwardBatch(uint32_t n) {
@@ -504,7 +522,7 @@ private:
 			           {bindOff(aa_, xv.off), bind(pa_, L.wf), bind(pa_, L.bias), bind(aa_, L.hpre), bind(aa_, inp_),
 			            bind(aa_, L.gm), bind(aa_, L.bt), bind(pa_, L.mix), bind(aa_, L.a),
 			            bindOff(aa_, sub(sk_, (HK - 1) * c, T * c).off)},
-			           {T, dil, K, c, as, FB(lo_.actBound)}, (T * c + 63) / 64, n);
+			           {T, dil, K, c, as, FB(lo_.actBound)}, convGroups(), n);
 			if (i < NL - 1) {
 				// mixin: x_{i+1} = x_i + conv1x1(a) + bias, in one kernel
 				const Ref xr = sub(L.x, padMax_ * c, T * c), xn = sub(L_[i + 1].x, padMax_ * c, T * c);
@@ -523,14 +541,24 @@ private:
 		std::memcpy(yOut_.data(), ioOutMap_, n * T * sizeof(float));
 	}
 
-	// g[k][j][i] += sum over the batch of d[t][i] * x[t + k*dil][j]: chunk partial sums, then a reduce over chunks
-	void wgrad(Batch& b, Bind d, Bind x, Ref g, uint32_t T, uint32_t dil, uint32_t K, uint32_t c, uint32_t n,
-	           uint32_t as) {
-		const uint32_t chunksPerEx = (T + WG_CHUNK - 1) / WG_CHUNK, nChunks = n * chunksPerEx, W = K * c * c;
-		const Bind ws{wsA_.buf.b, 0};
-		const int variant = c <= 8 ? 0 : c <= 16 ? 1 : 2;
-		b.dispatch(shared().wgradPart[variant], {d, x, ws}, {T, dil, K, c, as, chunksPerEx}, nChunks, 1);
-		b.dispatch(shared().wgradReduce, {ws, bind(pa_, g)}, {W, nChunks}, W, 1);
+	// g[k][j][i] += sum over the batch of d[t][i] * x[t + k*dil][j], in two steps: wgradPart writes the chunk partial
+	// sums into ws, then reduce() adds the chunks into g. Neither ends with a barrier: the caller groups them.
+	// workgroups along x of conv_film_fwd and conv_bwd_dx: one invocation per output element, 64 per workgroup
+	uint32_t convGroups() const { return (T_ * c_ + 63) / 64; }
+	// chunk counts over the batch: the 128-sample chunks of the bias and gain partials, and the weight-gradient chunks
+	uint32_t nChunks(uint32_t n) const { return n * ((T_ + WG_CHUNK - 1) / WG_CHUNK); }
+	uint32_t nWChunks(uint32_t n) const { return n * ((T_ + WT_CHUNK - 1) / WT_CHUNK); }
+	void wgradPart(Batch& b, Bind d, Bind x, const Arena& ws, uint32_t dil, uint32_t K, uint32_t n) {
+		const uint32_t T = T_, c = c_, chunksPerEx = (T + WT_CHUNK - 1) / WT_CHUNK;
+		// tap blocks of at most 6 taps, output-channel blocks of 8; combos = c * channel blocks * tap blocks
+		const uint32_t KBn = (K + 5) / 6, KB = (K + KBn - 1) / KBn, combos = c * ((c + 7) / 8) * KBn;
+		const uint32_t NCw = std::min<uint32_t>(combos, 64);
+		b.dispatchAsync(shared().wgradTile, {d, x, {ws.buf.b, 0}}, {T, dil, K, c, as_, chunksPerEx, KB, NCw}, nWChunks(n),
+		                (combos + NCw - 1) / NCw);
+	}
+	// g += the sum of the chunks' partials (W values per chunk)
+	void reduce(Batch& b, const Arena& ws, Ref g, uint32_t W, uint32_t chunks) {
+		b.dispatchAsync(shared().wgradReduce, {{ws.buf.b, 0}, bind(pa_, g)}, {W, chunks}, W, 1);
 	}
 
 	void backwardBatch(uint32_t n) {
@@ -554,47 +582,59 @@ private:
 		}
 		b.sync();
 		// head: gradient into the skip accumulator, and the head's weight, bias and scale gradients
-		b.dispatch(shared().headDskip, {bind(aa_, dyd_), bind(pa_, hw_), bind(aa_, dskip_)},
-		           {T, c, HK, FB(hbias_), FB(headScale_), as}, ((T + HK - 1) * c + 63) / 64, n);
-		b.dispatch(shared().headReduce,
+		b.dispatchAsync(shared().headDskip, {bind(aa_, dyd_), bind(pa_, hw_), bind(aa_, dskip_)},
+		                {T, c, HK, FB(hbias_), FB(headScale_), as}, ((T + HK - 1) * c + 63) / 64, n);
+		b.dispatchAsync(shared().headReduce,
 		           {bind(aa_, sk_), bind(aa_, dyd_), bind(aa_, yRaw_), bind(pa_, ghw_), bind(pa_, ghbias_), bind(pa_, gscale_)},
 		           {T, c, HK, FB(hbias_), FB(headScale_), as, n}, HK * c + 2, 1);
+		b.sync();
+		// Each layer runs as three groups of independent dispatches with one barrier after each:
+		//   1. (mixin) da = ds + conv1x1^T(dx), the mixin bias and weight partials (all read dx), and the previous
+		//      layer's convolution weight reduce;
+		//   2. (mixin) the mixin bias and weight reduces, and the FiLM backward (reads da, writes dh);
+		//   3. the convolution weight partials (read dh) and dx = conv^T(dh) (dx is no longer read by group 1).
+		// The convolution weight reduce runs in the next layer's group 1, since nothing reads wsA_ until then.
+		const Ref* pendingGwf = nullptr;
 		for (int i = NL - 1; i >= 0; i--) {
 			const LayerRefs& L = L_[i];
 			const uint32_t K = KERNEL[i], dil = DILATION[i], pad = padOf(i);
 			const Ref dsRows = sub(dskip_, (HK - 1) * c, T * c);
 			// gradient into the layer's activation: the skip rows, plus the mixin's for all but the last layer
 			Bind daB = bindOff(aa_, dsRows.off);
+			if (pendingGwf) reduce(b, wsA_, *pendingGwf, KERNEL[i + 1] * c * c, nWChunks(n));
 			if (i < NL - 1) {
-				// da = ds + conv1x1^T(dx); mixin bias and weight gradients from dx and a
-				b.dispatch(shared().convBwdDx, {bind(aa_, dxs_), bind(pa_, L.l1t), bindOff(aa_, dsRows.off), bind(aa_, da_)},
-				           {T, 0, 1, c, as}, (T * c + 63) / 64, n);
+				b.dispatchAsync(shared().convBwdDx, {bind(aa_, dxs_), bind(pa_, L.l1t), bindOff(aa_, dsRows.off), bind(aa_, da_)},
+				                {T, 0, 1, c, as}, convGroups(), n);
 				daB = bind(aa_, da_);
-				// mixin bias gradient: chunk partial sums, then the same reduce as the weight gradient
-				const uint32_t chunksPerEx = (T + WG_CHUNK - 1) / WG_CHUNK, nChunks = n * chunksPerEx;
-				const Bind ws{wsA_.buf.b, 0};
-				b.dispatch(shared().mixinBgPart, {bind(aa_, dxs_), ws}, {T, c, as, chunksPerEx}, nChunks, 1);
-				b.dispatch(shared().wgradReduce, {ws, bind(pa_, L.gl1b)}, {c, nChunks}, c, 1);
-				wgrad(b, bind(aa_, dxs_), bind(aa_, L.a), L.gl1, T, 0, 1, c, n, as);
+				b.dispatchAsync(shared().mixinBgPart, {bind(aa_, dxs_), {wsB_.buf.b, 0}}, {T, c, as, nChunks(n) / n}, nChunks(n), 1);
+				wgradPart(b, bind(aa_, dxs_), bind(aa_, L.a), wsM_, 0, 1, n);
+			}
+			if (pendingGwf || i < NL - 1) b.sync();
+			if (i < NL - 1) {
+				reduce(b, wsB_, L.gl1b, c, nChunks(n));
+				reduce(b, wsM_, L.gl1, c * c, nWChunks(n));
 			}
 			// FiLM backward: dh, and the per-example partial gain, bias, mixin and bias gradients
-			b.dispatch(shared().filmBwd,
-			           {daB, bind(aa_, L.a), bind(aa_, L.hpre), bind(aa_, inp_), bind(aa_, L.gm), bind(aa_, dh_),
-			            bind(aa_, L.fdg), bind(aa_, L.fdb), bind(aa_, L.fgmix), bind(aa_, L.fgbias)},
-			           {T, c, FB(lo_.actBound), as}, c, n);
-			// conv: weight gradient from dh and the saved input, then dx += conv^T(dh)
+			b.dispatchAsync(shared().filmBwd,
+			                {daB, bind(aa_, L.a), bind(aa_, L.hpre), bind(aa_, inp_), bind(aa_, L.gm), bind(aa_, dh_),
+			                 bind(aa_, L.fdg), bind(aa_, L.fdb), bind(aa_, L.fgmix), bind(aa_, L.fgbias)},
+			                {T, c, FB(lo_.actBound), as}, c, n);
+			b.sync();
+			// conv: weight partials from dh and the saved input, and dx = conv^T(dh)
 			const Ref xv = sub(L.x, (padMax_ - pad) * c, (pad + T) * c);
-			wgrad(b, bind(aa_, dh_), bindOff(aa_, xv.off), L.gwf, T, dil, K, c, n, as);
-			b.dispatch(shared().convBwdDx, {bind(aa_, dh_), bind(pa_, L.wt), bind(aa_, dxs_), bind(aa_, dxs_)},
-			           {T, dil, K, c, as}, (T * c + 63) / 64, n);
+			wgradPart(b, bind(aa_, dh_), bindOff(aa_, xv.off), wsA_, dil, K, n);
+			b.dispatchAsync(shared().convBwdDx, {bind(aa_, dh_), bind(pa_, L.wt), bind(aa_, dxs_), bind(aa_, dxs_)},
+			                {T, dil, K, c, as}, convGroups(), n);
+			b.sync();
+			pendingGwf = &L.gwf;
 		}
-		{
-			// input gain: grad rech[j] = sum over the batch of dx0[t][j] * in[t]
-			const uint32_t chunksPerEx = (T + WG_CHUNK - 1) / WG_CHUNK, nChunks = n * chunksPerEx;
-			const Bind ws{wsA_.buf.b, 0};
-			b.dispatch(shared().gainGradPart, {bind(aa_, dxs_), bind(aa_, inp_), ws}, {T, c, as, chunksPerEx}, nChunks, 1);
-			b.dispatch(shared().wgradReduce, {ws, bind(pa_, grech_)}, {c, nChunks}, c, 1);
-		}
+		// the first layer's weight reduce, and the input gain: grad rech[j] = sum over the batch of dx0[t][j] * in[t]
+		reduce(b, wsA_, *pendingGwf, KERNEL[0] * c * c, nWChunks(n));
+		b.dispatchAsync(shared().gainGradPart, {bind(aa_, dxs_), bind(aa_, inp_), {wsB_.buf.b, 0}},
+		                {T, c, as, nChunks(n) / n}, nChunks(n), 1);
+		b.sync();
+		reduce(b, wsB_, grech_, c, nChunks(n));
+		b.sync();
 		rc.clear();
 		for (uint32_t e = 0; e < n; e++)
 			for (int l = 0; l < NL; l++) {
