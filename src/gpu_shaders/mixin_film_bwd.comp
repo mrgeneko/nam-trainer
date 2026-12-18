@@ -13,6 +13,9 @@
 //   [2C, 3C) sum v              the FiLM bias gradient
 //   [3C, 4C) sum dh * in        the input mixin gradient
 //   [4C, 5C) sum dh             the convolution bias gradient
+// With the mixin and C <= 8 it also writes the mixin weight gradient, part2[chunk][a_channel * C + dx_channel] =
+// sum a[t][a_channel] * dx[t][dx_channel] (a recomputed from z; this pass has dx and a's channel pair at hand), the same
+// numbers wgrad_tile gave for K = 1 from the stored a; otherwise (C > 8) the host runs wgrad_tile for it.
 // chunk_reduce.comp adds the chunks: over the whole batch for the mixin bias, per example for the FiLM sums (they
 // multiply the example's own conditioning on the host).
 // Thread mapping: the first R*CP threads (CP = ceil(C / 2) channel pairs per row, R = 256 / CP rows at a time) each own
@@ -34,6 +37,7 @@ layout(std430, binding = 5) readonly buffer In   { float inp[];  }; // [n] (floa
 layout(std430, binding = 6) readonly buffer Gm   { float gm[];   }; // [C] per example (float32)
 layout(std430, binding = 7) writeonly buffer Dh  { uint dh[];    }; // [n][C] per example
 layout(std430, binding = 8) writeonly buffer Part { float part[]; }; // [nChunks][5C]
+layout(std430, binding = 9) writeonly buffer Part2 { float part2[]; }; // [nChunks][C*C] (mixin weight gradient)
 
 layout(push_constant) uniform P {
     uint n;           // samples per example
@@ -46,7 +50,11 @@ layout(push_constant) uniform P {
 
 const uint CP = (CS + 1u) / 2u;
 shared float sw[CS * CS];
-shared float red[10 * 256]; // (kind, channel of the pair) x lid
+const uint MW = CS <= 8u ? 2u * CS : 0u; // the mixin weight gradient's sums per thread: (channel of the pair, dx channel)
+const uint NS = 10u + MW;                // all the thread's sums
+const uint NSMAX = 26u;                  // (array size: a specialization constant cannot size one)
+const uint NR = 13u;                     // sums combined per round through shared memory
+shared float red[NR * 256]; // (sum of the round) x lid
 
 void main() {
     const uint C = CS, lid = gl_LocalInvocationID.x;
@@ -65,8 +73,8 @@ void main() {
         for (uint k = lid; k < C * C; k += 256) sw[k] = l1t[k];
         barrier();
     }
-    float s[10];
-    for (uint k = 0; k < 10; k++) s[k] = 0.0;
+    float s[NSMAX];
+    for (uint k = 0; k < NSMAX; k++) s[k] = 0.0;
     if (live) {
         const float g0 = gm[baseF + i0], b0 = bt[baseF + i0];
         const float g1 = two ? gm[baseF + i1] : 0.0, b1 = two ? bt[baseF + i1] : 0.0;
@@ -94,6 +102,14 @@ void main() {
             const vec2 hp = two ? LD2(hpre, idx) : vec2(LD(hpre, idx), 0.0);
             precise float z0 = hp.x * g0 + b0;
             precise float z1 = hp.y * g1 + b1;
+            if (mixin && MW != 0u) { // a = leaky(z) (conv_film_fwd's stored a); outer product with the whole dx row
+                const float a0 = z0 < 0.0 ? 0.01 * z0 : z0, a1 = z1 < 0.0 ? 0.01 * z1 : z1;
+                for (uint j = 0; j < C; j++) {
+                    const float dj = HALF != 0u ? unpackHalf2x16(dx[(row + (j & ~1u)) >> 1u])[j & 1u] : uintBitsToFloat(dx[row + j]);
+                    s[10u + j] += a0 * dj;
+                    s[10u + C + j] += a1 * dj;
+                }
+            }
             const vec2 v = vec2(da.x * (z0 < 0.0 ? 0.01 : 1.0), da.y * (z1 < 0.0 ? 0.01 : 1.0));
             const vec2 d = vec2(v.x * g0, v.y * g1);
             const float xin = inp[baseF + t];
@@ -108,25 +124,37 @@ void main() {
             s[9] += d.y;
         }
     }
-    // kinds as in the header, [kind * 2 + (channel of the pair)] x lid
-    for (uint k = 0; k < 10; k++) red[k * 256u + lid] = s[k];
-    barrier();
-    // tree over the rows k of each pair (thread lid = pair + k*CP): fold rows [P, R) onto [0, R - P), with P the
-    // largest power of two <= R, then halve
+    // kinds as in the header, [kind * 2 + (channel of the pair)] x lid; then the mixin weight gradient's [e * C + j]
     uint P = 1u;
     while (P * 2u <= R) P *= 2u;
-    if (lid < (R - P) * CP)
-        for (uint k = 0; k < 10u; k++) red[k * 256u + lid] += red[k * 256u + lid + P * CP];
-    barrier();
-    for (uint h = P / 2u; h > 0u; h /= 2u) {
-        if (lid < h * CP)
-            for (uint k = 0; k < 10u; k++) red[k * 256u + lid] += red[k * 256u + lid + h * CP];
+    const uint nUse = mixin && MW != 0u ? NS : 10u;
+    for (uint r0 = 0u; r0 < nUse; r0 += NR) {
+        for (uint k = 0; k < NR; k++)
+            if (r0 + k < NS) red[k * 256u + lid] = s[r0 + k];
         barrier();
-    }
-    if (lid < CP) {
-        for (uint kind = 0; kind < 5u; kind++) {
-            part[ch * 5u * C + kind * C + i0] = red[(kind * 2u) * 256u + lid];
-            if (two) part[ch * 5u * C + kind * C + i1] = red[(kind * 2u + 1u) * 256u + lid];
+        // tree over the rows k of each pair (thread lid = pair + k*CP): fold rows [P, R) onto [0, R - P), with P the
+        // largest power of two <= R, then halve
+        if (lid < (R - P) * CP)
+            for (uint k = 0; k < NR; k++) red[k * 256u + lid] += red[k * 256u + lid + P * CP];
+        barrier();
+        for (uint h = P / 2u; h > 0u; h /= 2u) {
+            if (lid < h * CP)
+                for (uint k = 0; k < NR; k++) red[k * 256u + lid] += red[k * 256u + lid + h * CP];
+            barrier();
         }
+        if (lid < CP) {
+            for (uint k = 0; k < NR; k++) {
+                const uint sl = r0 + k;
+                if (sl >= nUse) break;
+                if (sl < 10u) {
+                    const uint kind = sl / 2u, e = sl % 2u;
+                    if (e == 0u || two) part[ch * 5u * C + kind * C + i0 + e] = red[k * 256u + lid];
+                } else {
+                    const uint m = sl - 10u, e = m / C, j = m % C;
+                    if (e == 0u || two) part2[ch * C * C + (i0 + e) * C + j] = red[k * 256u + lid];
+                }
+            }
+        }
+        barrier();
     }
 }
