@@ -98,14 +98,22 @@ inline void init(Ctx& c) {
 	}
 	std::vector<VkPhysicalDevice> devs(ndev);
 	VK(vkEnumeratePhysicalDevices(c.inst, &ndev, devs.data()));
-	// prefer a discrete GPU (integrated ones are listed first on some systems)
+	// prefer a discrete GPU (integrated ones are listed first on some systems); on a Mac with both KosmicKrisp and
+	// MoltenVK installed (they list the same GPU), KosmicKrisp: it is conformant and faster here
 	VkPhysicalDevice phys = devs[0];
+	bool haveDiscrete = false, haveKosmic = false;
 	for (VkPhysicalDevice d : devs) {
-		VkPhysicalDeviceProperties pr;
-		vkGetPhysicalDeviceProperties(d, &pr);
-		if (pr.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) {
+		VkPhysicalDeviceDriverProperties drv{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+		VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+		p2.pNext = &drv;
+		vkGetPhysicalDeviceProperties2(d, &p2);
+		if (p2.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU && !haveDiscrete) {
 			phys = d;
-			break;
+			haveDiscrete = true;
+		}
+		if (!haveDiscrete && !haveKosmic && std::strstr(drv.driverName, "KosmicKrisp")) {
+			phys = d;
+			haveKosmic = true;
 		}
 	}
 	VkPhysicalDeviceSubgroupProperties sgp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};
