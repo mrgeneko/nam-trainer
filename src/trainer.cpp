@@ -270,7 +270,9 @@ struct Run {
 		auto cut = [&](size_t k) {
 			return std::async(std::launch::async, [&, k] {
 				prof::Scope pb(&prof::phaseNs[prof::VBATCH]);
-				return makeBatch(plan[k].data(), static_cast<int>(plan[k].size()));
+				Batch vb = makeBatch(plan[k].data(), static_cast<int>(plan[k].size()));
+				vb.meanEnergy = meanTargetEnergy(vb, loss);
+				return vb;
 			});
 		};
 		std::future<Batch> next;
