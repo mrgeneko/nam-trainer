@@ -45,19 +45,28 @@ void main() {
     uint baseF = gl_WorkGroupID.y * p.as;
     uint base = baseF * (HALF != 0u ? 2u : 1u);
     float acc[CS];
-    for (uint i = 0; i < CS; i++) acc[i] = bias[i];
+    float xl[CS]; // the last tap's row (x at t): the mixin's residual, kept from the convolution's loads
+    for (uint i = 0; i < CS; i++) {
+        acc[i] = bias[i];
+        xl[i] = 0.0;
+    }
     for (uint k = 0; k < p.K; k++) {
         uint xrow = base + p.xo + (t + k * p.dil) * CS;
         uint wb = k * CS * CS;
         if (HALF != 0u) { // (CS is even) a pair of channels per load
             for (uint j = 0; j < CS; j += 2u) {
                 const vec2 xv = unpackHalf2x16(x[(xrow + j) >> 1u]);
+                if (k == p.K - 1u) {
+                    xl[j] = xv.x;
+                    xl[j + 1u] = xv.y;
+                }
                 for (uint i = 0; i < CS; i++) acc[i] += w[wb + j * CS + i] * xv.x;
                 for (uint i = 0; i < CS; i++) acc[i] += w[wb + (j + 1u) * CS + i] * xv.y;
             }
         } else {
             for (uint j = 0; j < CS; j++) {
                 const float xv = uintBitsToFloat(x[xrow + j]);
+                if (k == p.K - 1u) xl[j] = xv;
                 for (uint i = 0; i < CS; i++) acc[i] += w[wb + j * CS + i] * xv;
             }
         }
@@ -75,9 +84,8 @@ void main() {
     STROW(hpre, o, hv, CS);
     if (CS > 8u) STROW(a, o, av, CS); // (up to width 8 skip_sum.comp computes a from hpre)
     if (p.mixin != 0) {
-        uint xrow = base + p.xo + (t + (p.K - 1) * p.dil) * CS;
         float r[CS];
-        for (uint i = 0; i < CS; i++) r[i] = LD(x, xrow + i) + l1b[i];
+        for (uint i = 0; i < CS; i++) r[i] = xl[i] + l1b[i];
         for (uint j = 0; j < CS; j++) {
             const float aj = rnd(av[j]); // the next layer's mixin sees the stored activation
             for (uint i = 0; i < CS; i++) r[i] += l1w[j * CS + i] * aj;

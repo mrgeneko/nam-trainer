@@ -305,8 +305,42 @@ public:
 		std::memcpy(paStageMap_, paHost_.data(), paBytes_);
 	}
 	Groups forwardGroups() { return forwardGroupsImpl(); }
+	// debugging (PNAM_DBG_DUMP=path): example 0's activation arena after the forward pass, and an index of its arrays
+	void debugDump(const char* path) {
+		auto& c = shared().ctx;
+		const size_t bytes = aaBytesOne_;
+		vku::Buf host = vku::makeBufReadback(c, bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+		Batch b;
+		b.copyAsync(aa_.buf.b, host.b, {{0, 0, bytes}});
+		b.sync();
+		b.run();
+		void* m = nullptr;
+		VK(vkMapMemory(c.dev, host.m, 0, VK_WHOLE_SIZE, 0, &m));
+		vku::invalidate(c, host, 0);
+		if (FILE* f = std::fopen(path, "wb")) {
+			std::fwrite(m, 1, bytes, f);
+			std::fclose(f);
+		}
+		if (FILE* f = std::fopen((std::string(path) + ".idx").c_str(), "w")) {
+			auto line = [&](const std::string& n, Ref r) { std::fprintf(f, "%s %zu %zu\n", n.c_str(), r.off / 4, r.n); };
+			for (int l = 0; l < NL; l++) {
+				line("L" + std::to_string(l) + ".gm", L_[l].gm);
+				line("L" + std::to_string(l) + ".bt", L_[l].bt);
+				line("L" + std::to_string(l) + ".x", L_[l].x);
+				line("L" + std::to_string(l) + ".hpre", L_[l].hpre);
+				line("L" + std::to_string(l) + ".a", L_[l].a);
+			}
+			line("inp", inp_);
+			line("sk", sk_);
+			line("yRaw", yRaw_);
+			line("yOut", yOut_d_);
+			std::fclose(f);
+		}
+		vkUnmapMemory(c.dev, host.m);
+	}
 	void endForward() {
 		vku::invalidate(shared().ctx, ioOut_, 0);
+		if (const char* dp = std::getenv("PNAM_DBG_DUMP")) debugDump(dp);
 		std::memcpy(yOut_.data(), ioOutMap_, static_cast<size_t>(n_) * T_ * sizeof(float));
 	}
 	const float* y() const { return yOut_.data(); }
