@@ -3,6 +3,7 @@
 #include "profile.h"
 
 #include <algorithm>
+#include <optional>
 #include <cstdlib>
 #include <future>
 
@@ -277,9 +278,12 @@ EvalResult Engine::evaluate(const std::vector<std::vector<float>>& w, const Batc
 	std::vector<std::vector<float>> ys(gpu_ ? NT : 0);
 	if (gpu_) {
 		for (auto& y : ys) y.resize(static_cast<size_t>(b.B) * N);
+		prof::Scope pf(&prof::phaseNs[prof::VFWD]);
 		gpuForwardAll(w, b.B, N, b.audio.data(), b.knobs.data(), ys);
 	}
+	std::optional<prof::Scope> pw(std::in_place, &prof::phaseNs[prof::VPREP]);
 	const auto targets = prepared.get();
+	pw.emplace(&prof::phaseNs[prof::VLOSS]);
 	const double me = meanEnergy(targets);
 	double rawMean = 0;
 	for (const auto& t : targets) rawMean += t.rawEnergy;
