@@ -1,6 +1,8 @@
 #version 450
 // The ESR denominators, one workgroup: each example's target energy from loss_energy.comp's sums, their mean over the
 // batch, den = max(energy, floor * mean + 1e-12), and the gradient factor g2 = 2 / (den * B) (MSE: 2 / (B * T)).
+// When the step is split into sub-batches, B here is the sub-batch's size and the whole batch's size (btot) and mean
+// target energy (meanOver, > 0) come from the host.
 layout(local_size_x = 64) in;
 layout(std430, binding = 0) buffer Out { uint o[]; };
 layout(push_constant) uniform P {
@@ -12,6 +14,8 @@ layout(push_constant) uniform P {
     uint g2Off;
     uint mse;
     float floorv;
+    float btot;     // size of the whole batch (0: the examples of this call)
+    float meanOver; // mean target energy of the whole batch (0: of the examples of this call)
 } p;
 shared float en[64];
 void main() {
@@ -24,9 +28,11 @@ void main() {
     float mean = 0.0;
     for (uint k = 0u; k < p.B; k++) mean += en[k];
     mean /= float(p.B);
+    if (p.meanOver > 0.0) mean = p.meanOver;
+    const float bt = p.btot > 0.0 ? p.btot : float(p.B);
     if (tid < p.B) {
         const float den = max(en[tid], p.floorv * mean + 1e-12);
         o[p.denOff + tid] = floatBitsToUint(den);
-        o[p.g2Off + tid] = floatBitsToUint(p.mse != 0u ? 2.0 / (float(p.B) * float(p.T)) : 2.0 / (den * float(p.B)));
+        o[p.g2Off + tid] = floatBitsToUint(p.mse != 0u ? 2.0 / (bt * float(p.T)) : 2.0 / (den * bt));
     }
 }

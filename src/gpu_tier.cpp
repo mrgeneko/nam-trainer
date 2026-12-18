@@ -354,6 +354,7 @@ public:
 
 	// ---- the loss on the GPU (after begin): the target goes up with the step; forward, loss and backward are then
 	// one submission (stepGroupsWithLoss), and lossResult() reads the loss and the loss scale back ----
+	size_t arenaBytesOne() const { return aaBytesOne_; }
 	void beginLoss(const gpu::LossSpec& s, const float* target, long lead, long T) {
 		if (n_ > 64) throw std::runtime_error("gpu tier: the GPU loss handles at most 64 examples");
 		if (static_cast<uint32_t>(lead + T) != T_) throw std::runtime_error("gpu tier: history + samples != the tier length");
@@ -377,7 +378,7 @@ public:
 		const LossLayout L = lossLayout(lossT_);
 		const float* o = reinterpret_cast<const float*>(ioLossOutMap_);
 		invS_ = half_ ? 1.f / o[1] : 1.f;
-		const double B = n_, T = lossT_;
+		const double B = ls_.batchTotal > 0 ? static_cast<double>(ls_.batchTotal) : static_cast<double>(n_), T = lossT_;
 		double total = 0;
 		for (uint32_t e = 0; e < n_; e++) {
 			double num = 0;
@@ -746,6 +747,7 @@ private:
 		const uint32_t T = lossT_, lead = lossLead_, as = as_, n = n_, cap = cap_;
 		const LossLayout L = lossLayout(T);
 		const gpu::LossSpec s = ls_;
+		const double Btot = s.batchTotal > 0 ? static_cast<double>(s.batchTotal) : static_cast<double>(n);
 		const bool half = half_, stft = s.mrstftWeight != 0.f, pre = s.preEmph > 0.f;
 		const uint32_t yOff = static_cast<uint32_t>(yOut_d_.off / 4) + lead, tOff = static_cast<uint32_t>(tgt_.off / 4) + lead,
 		               dyOff = static_cast<uint32_t>(dyd_.off / 4) + lead;
@@ -761,7 +763,7 @@ private:
 				size_t pOff = L.stftOff;
 				for (uint32_t r = 0; r < 3; r++) {
 					const double H = (512u << r) / 2;
-					const float wgt = static_cast<float>(static_cast<double>(s.mrstftWeight) / (3.0 * n * (H + 1) * L.F[r]));
+					const float wgt = static_cast<float>(static_cast<double>(s.mrstftWeight) / (3.0 * Btot * (H + 1) * L.F[r]));
 					b.dispatchAsync(shared().lossStft, {{aa_.buf.b, 0}, {lossFg_.b, 0}, {lossOut_.b, 0}},
 					                {r, T, as, yOff, tOff, cap, static_cast<uint32_t>(pOff), FB(wgt)}, L.F[r], n);
 					pOff += static_cast<size_t>(cap) * L.F[r];
@@ -771,7 +773,9 @@ private:
 			                {T, as, tOff, pre ? 1u : 0u, FB(s.preEmph), L.enOff}, L.gx, n);
 		});
 		g.push_back([=, this](Batch& b) {
-			b.dispatchAsync(shared().lossDen, {{lossOut_.b, 0}}, {n, T, L.gx, L.enOff, L.denOff, L.g2Off, s.mse ? 1u : 0u, FB(s.floor)}, 1, 1);
+			b.dispatchAsync(shared().lossDen, {{lossOut_.b, 0}}, {n, T, L.gx, L.enOff, L.denOff, L.g2Off, s.mse ? 1u : 0u, FB(s.floor),
+			                 FB(s.batchTotal > 0 ? static_cast<float>(s.batchTotal) : 0.f),
+			                 FB(s.meanEnergy > 0 ? static_cast<float>(s.meanEnergy) : 0.f)}, 1, 1);
 		});
 		g.push_back([=, this](Batch& b) {
 			const uint32_t flags = (s.mse ? 1u : 0u) | (pre ? 2u : 0u) | (stft ? 4u : 0u) | (half ? 8u : 0u);
@@ -1037,6 +1041,12 @@ bool available() {
 std::unique_ptr<Tier> makeGpuTier(const Layout& lo, size_t T, size_t capacity) {
 	if (!available()) throw std::runtime_error("no Vulkan compute device (set PNAM_GPU_SHADERS to the shader folder)");
 	return std::make_unique<GpuTier>(lo, T, capacity);
+}
+
+long maxExamples(const Layout& lo, size_t T) {
+	const std::unique_ptr<Tier> t = makeGpuTier(lo, T, 1);
+	const size_t one = dynamic_cast<GpuTier&>(*t).arenaBytesOne();
+	return static_cast<long>(std::max<size_t>(1, shared().ctx.maxBuf / one));
 }
 
 namespace {

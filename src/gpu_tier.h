@@ -42,7 +42,14 @@ void stepTogether(const std::vector<StepJob>& jobs, long B, const float* audio, 
 struct LossSpec {
 	bool mse = false;
 	float preEmph = 0.85f, floor = 0.05f, mrstftWeight = 0.1f; // as LossConfig
+	// A step split into sub-batches gives each the whole batch's size and mean (pre-emphasised) target energy, which the
+	// loss divides by: batchTotal (0: the examples of the call) and meanEnergy (<= 0: computed on the device).
+	long batchTotal = 0;
+	double meanEnergy = -1;
 };
+// How many examples of length T one step of this tier takes at most: its activations are one device buffer, which
+// holds at most the device's buffer limit (4 GiB on RADV).
+long maxExamples(const Layout& lo, size_t T);
 double stepTogetherGpuLoss(const std::vector<StepJob>& jobs, long B, const float* audio, const float* knobs, long P,
                            long lead, long T, const float* target, const LossSpec& spec);
 struct ForwardJob {
