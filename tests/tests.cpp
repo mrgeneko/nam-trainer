@@ -384,6 +384,62 @@ static int trainUntil(const Options& o, long epochs) {
 	return r;
 }
 
+// Exponential decay (--lr-gamma): resume must restore the decay factor, continue the run exactly, and
+// accept a new --epochs (the decay does not depend on the length). A different --lr-gamma must be refused.
+static void testResumeExponential() {
+	const std::string toy = toyDataset();
+	auto opts = [&](const std::string& dir, const std::string& resume, long epochs, double gamma) {
+		fs::create_directories(dir + "/ck");
+		std::vector<std::string> args = {"--dataset", toy, "--output", dir + "/m.param.nam", "--checkpoint-dir",
+		                                 dir + "/ck", "--widths", "4,8", "--batch-size", "4", "--crop-len", "4096",
+		                                 "--steps-per-epoch", "5", "--seed", "9", "--epochs", std::to_string(epochs),
+		                                 "--lr-gamma", std::to_string(gamma), "--stale-epochs", "0"};
+		if (!resume.empty()) args.insert(args.end(), {"--resume", resume});
+		return parseOptions(args);
+	};
+	const long N = 6;
+	const std::string a = work + "/exp_straight", b = work + "/exp_resumed";
+	fs::remove_all(a);
+	fs::remove_all(b);
+	trainUntil(opts(a, "", 8, 0.9), N);
+	fs::create_directories(b + "/ck");
+	writeFileAtomic(b + "/ck/STOP", ""); // stop after epoch 1
+	train(opts(b, "", 8, 0.9));
+	trainUntil(opts(b, b + "/ck/latest.ckpt", 8, 0.9), N);
+	const auto ra = parseCsv(readFile(a + "/ck/metrics.csv")), rb = parseCsv(readFile(b + "/ck/metrics.csv"));
+	check((long)ra.size() > N && (long)rb.size() > N, "exp: both runs reached the target epoch", (double)rb.size() - 1, N);
+	int bad = 0;
+	for (long r = 0; r <= N && r < (long)std::min(ra.size(), rb.size()); r++)
+		for (size_t c = 0; c < ra[0].size(); c++)
+			if (c != 6) bad += ra[r][c] != rb[r][c]; // column 6 is elapsed_s
+	below("exp: metrics.csv cells differing after resume", bad, 0);
+
+	// a different --epochs is allowed for an exponential run
+	const std::string c = work + "/exp_longer";
+	fs::remove_all(c);
+	fs::create_directories(c + "/ck");
+	writeFileAtomic(c + "/ck/STOP", "");
+	train(opts(c, "", 8, 0.9));
+	bool threwEpochs = false;
+	try {
+		trainUntil(opts(c, c + "/ck/latest.ckpt", 20, 0.9), 3);
+	} catch (const std::exception& e) {
+		threwEpochs = true;
+		std::printf("     (%s)\n", e.what());
+	}
+	check(!threwEpochs, "exp: resume accepts a new --epochs", 0, 0);
+
+	// a different decay factor is refused: the schedule would silently change otherwise
+	bool threwGamma = false;
+	try {
+		train(opts(c, c + "/ck/latest.ckpt", 8, 0.5));
+	} catch (const std::exception& e) {
+		threwGamma = true;
+		std::printf("     (%s)\n", e.what());
+	}
+	check(threwGamma, "exp: resume refuses a different --lr-gamma", 0, 0);
+}
+
 static void testResume() {
 	const std::string toy = toyDataset();
 	auto options = [&](const std::string& dir, const std::string& resume) {
@@ -789,7 +845,7 @@ int main(int argc, char** argv) {
 	    {"model", testModel}, {"loss", testLoss},           {"init", testInit},     {"rng", testRng},
 	    {"features", testFeatures}, {"reports", testReports}, {"feature_runs", testFeatureRuns},
 	    {"optim", testOptim}, {"schedule", testSchedule},   {"sampling", testSampling},
-	    {"export", testExport}, {"runs", testRuns},         {"resume", testResume}, {"options", testOptions},
+	    {"export", testExport}, {"runs", testRuns},         {"resume", testResume}, {"resume-exp", testResumeExponential}, {"options", testOptions},
 	    {"align", testAlign}};
 	try {
 		const auto g = groups.find(group);

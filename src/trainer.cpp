@@ -460,8 +460,13 @@ int train(Options options) {
 			throw std::runtime_error("capture-chain mismatch between checkpoint and dataset: " + why);
 		if (c.sched.openEnded != openEnded)
 			throw std::runtime_error("cannot resume across open-ended (--epochs 0) and fixed-epoch runs");
-		if (!openEnded && c.sched.tMax != opt.epochs)
-			throw std::runtime_error("a fixed-epoch run can only be resumed with the same --epochs (" +
+		// The exponential decay (--lr-gamma) does not depend on the epoch count, so an exponential run may
+		// be resumed with a new --epochs. A cosine run's curve is fixed by its length, so it may not.
+		if (!openEnded && c.sched.gamma != opt.lrGamma)
+			throw std::runtime_error("checkpoint was trained with --lr-gamma " + std::to_string(c.sched.gamma) +
+			                         "; resume with the same value");
+		if (!openEnded && c.sched.gamma == 0 && c.sched.tMax != opt.epochs)
+			throw std::runtime_error("a cosine fixed-epoch run can only be resumed with the same --epochs (" +
 			                         std::to_string(c.sched.tMax) + ")");
 		bool spectralSaved = false;
 		for (const auto& s : c.spectral) spectralSaved |= !s.empty();
@@ -472,6 +477,7 @@ int train(Options options) {
 		run.model = c.model;
 		run.adam = c.opt;
 		run.sched = c.sched;
+		if (!openEnded) run.sched.tMax = opt.epochs; // the exponential path ignores it; keep it honest
 		run.sched.tMult = opt.restartMult;
 		run.sched.t0 = opt.restartPeriod;
 		run.bestEsr = c.bestEsr;
