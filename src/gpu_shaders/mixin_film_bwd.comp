@@ -15,8 +15,9 @@
 // Thread mapping: the first R*C threads (R = 256 / C rows at a time) each own one channel i = lid % C and walk rows
 // lid / C, lid / C + R, ... of the chunk, so that a pass reads and writes R*C consecutive floats (coalesced) and each
 // thread's sums stay in one channel. The R sums of each channel are then added in shared memory, as a tree.
+// CS (the channel count) is a specialization constant: the index math folds and the mixin loop unrolls.
 layout(local_size_x = 256) in;
-const uint CMAX = 32; // MAX_CHANNELS
+layout(constant_id = 0) const uint CS = 8;
 
 layout(std430, binding = 0) readonly buffer Dx   { float dx[];   }; // [n][C] per example (unused without mixin)
 layout(std430, binding = 1) readonly buffer L1t  { float l1t[];  }; // [C][C]: l1t[j][i] = the mixin weight from a_i to x_j
@@ -30,17 +31,17 @@ layout(std430, binding = 8) writeonly buffer Part { float part[]; }; // [nChunks
 
 layout(push_constant) uniform P {
     uint n;           // samples per example
-    uint C;
+    uint C;           // == CS
     uint as;          // per-example stride of the activation arena (floats)
     uint chunksPerEx;
     uint mixin;       // 1: da includes the mixin's gradient
 } p;
 
-shared float sw[CMAX * CMAX];
+shared float sw[CS * CS];
 shared float red[5 * 256];
 
 void main() {
-    const uint C = p.C, lid = gl_LocalInvocationID.x;
+    const uint C = CS, lid = gl_LocalInvocationID.x;
     const uint ch = gl_WorkGroupID.x;
     const uint base = (ch / p.chunksPerEx) * p.as;
     const uint CHn = (p.n + p.chunksPerEx - 1) / p.chunksPerEx;

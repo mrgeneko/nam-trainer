@@ -1,7 +1,9 @@
 #version 450
 // Fused layer forward for B examples (group y = example): the dilated causal convolution, then the FiLM epilogue on
 // the same element:
-//   hpre = conv + mix*in;  a = leaky(hpre*gm + bt);  sk += a
+//   hpre = conv + mix*in;  a = leaky(hpre*gm + bt)
+// (skip_sum.comp adds the layers' a into the skip accumulator a few layers at a time: one write of sk per few layers
+// instead of a read and a write per layer)
 // and, when mixin != 0, the mixin (as the per-element conv_res_fwd.comp did): xn = x + conv1x1(a) + l1b, where x at
 // sample t is the last tap's row (storage row t + pad), just loaded. Saves the mixin's dispatch and its reads of a and x.
 // One invocation per sample computes all CS channels. CS (the channel count) is a specialization constant, so the
@@ -19,10 +21,9 @@ layout(std430, binding = 5) readonly buffer Gm   { float gm[];   }; // [C] per e
 layout(std430, binding = 6) readonly buffer Bt   { float bt[];   }; // [C] per example
 layout(std430, binding = 7) readonly buffer Mix  { float mix[];  }; // [C] shared
 layout(std430, binding = 8) writeonly buffer A   { float a[];    }; // [n][C] per example
-layout(std430, binding = 9) buffer Sk           { float sk[];   }; // [n][C] per example: skip accumulator
-layout(std430, binding = 10) readonly buffer L1W { float l1w[];  }; // [C][C] (j, i): mixin weights
-layout(std430, binding = 11) readonly buffer L1B { float l1b[];  }; // [C]: mixin bias
-layout(std430, binding = 12) writeonly buffer Xn { float xn[];   }; // [n][C] per example: the next layer's input
+layout(std430, binding = 9) readonly buffer L1W { float l1w[];  }; // [C][C] (j, i): mixin weights
+layout(std430, binding = 10) readonly buffer L1B { float l1b[];  }; // [C]: mixin bias
+layout(std430, binding = 11) writeonly buffer Xn { float xn[];   }; // [n][C] per example: the next layer's input
 
 layout(push_constant) uniform P {
     uint n;
@@ -56,7 +57,6 @@ void main() {
         float v = h * gm[base + i] + bt[base + i];
         v = v < 0.0 ? 0.01 * v : v;
         a[o + i] = v;
-        sk[o + i] += v;
         av[i] = v;
     }
     if (p.mixin != 0) {
