@@ -23,8 +23,11 @@ struct Batch {
 	long T = 0;    // scored samples per example
 	long lead = 0; // input samples before them, so the first scored output has its full history
 	std::vector<float> audio, target, knobs; // [B*(lead+T)], [B*T], [B*P]
+	double meanEnergy = -1; // the mean over the batch of its pre-emphasised targets' energies, if known (meanTargetEnergy())
 	const float* input(long e) const { return &audio[e * (lead + T)]; }
 };
+// The mean over the batch of the pre-emphasised targets' energies (the loss's floor is relative to it)
+double meanTargetEnergy(const Batch& b, const LossConfig& cfg);
 
 struct EvalResult {
 	std::vector<double> loss; // per tier: batch loss

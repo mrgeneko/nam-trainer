@@ -139,7 +139,7 @@ std::vector<Target> Engine::prepare(const Batch& b, const LossConfig& cfg) {
 }
 
 // the mean over the batch of the pre-emphasised targets' energies (what meanEnergy() gives, without the spectra)
-static double meanTargetEnergy(const Batch& b, const LossConfig& cfg) {
+double meanTargetEnergy(const Batch& b, const LossConfig& cfg) {
 	const float c = cfg.preEmph > 0 ? cfg.preEmph : 0.f;
 	const long skip = cfg.preEmph > 0 ? 1 : 0;
 	double sum = 0;
@@ -191,7 +191,8 @@ double Engine::step(const std::vector<std::vector<float>>& w, const Batch& b, co
 			const long parts = (b.B + m - 1) / m, per = (b.B + parts - 1) / parts;
 			if (parts > 1) {
 				spec.batchTotal = b.B;
-				spec.meanEnergy = meanTargetEnergy(b, cfg);
+				prof::Scope profTgt(&prof::phaseNs[prof::TGT]);
+				spec.meanEnergy = b.meanEnergy >= 0 ? b.meanEnergy : meanTargetEnergy(b, cfg);
 			}
 			double total = 0;
 			for (long s = 0; s < b.B; s += per) {
