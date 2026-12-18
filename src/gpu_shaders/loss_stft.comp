@@ -1,0 +1,105 @@
+#version 450
+// Multi-resolution STFT loss, one workgroup per (frame, example, resolution r): N = 512 << r, hop = N / 4, periodic
+// Hann window, centred with reflect padding (loss.cpp). One complex FFT carries both signals: the model output in the
+// real part and the target in the imaginary part; Y_k = (Z_k + conj Z_{N-k}) / 2 and T_k = (Z_k - conj Z_{N-k}) / 2i.
+// Per frame: sum_k | |Y_k| - |T_k| | (magnitudes sqrt(max(power, 1e-8)), bins 0..N/2) into part[], and the gradient of
+// wgt * that sum with respect to the frame's input samples, Re(sum_k G_k e^{+i...}) * window with
+// G_k = wgt * sign(d_k) / |Y_k| * Y_k, by the same FFT on conj(G) (inverse(G) = conj(FFT(conj G))), into fg[]. The
+// frames' contributions are added up (overlap, reflect fold) by loss_grad.comp.
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer Arena { float ar[]; };
+layout(std430, binding = 1) writeonly buffer Fg { float fg[]; };    // [e][F][N] per resolution, resolutions in sequence
+layout(std430, binding = 2) buffer Part { float part[]; };           // per (e, frame) sums at pOff
+
+layout(push_constant) uniform P {
+    uint r;
+    uint T;     // samples per example
+    uint as;    // per-example stride of the arena (floats)
+    uint yOff;  // float offset in the arena of the output's first sample (after the history)
+    uint tOff;  // the target's first sample
+    uint cap;   // examples the fg layout is made for
+    uint pOff;  // float offset in part[] of this resolution's sums
+    float wgt;  // mrstft weight / (3 * B * (N/2 + 1) * F)
+} p;
+
+shared vec2 sh[2048];
+shared vec2 tw[1024];
+shared float red[256];
+
+const float EPS = 1e-8;
+const float TWO_PI = 6.28318530717958647692;
+
+void fft(uint N, uint L) {
+    barrier();
+    for (uint s = 1u; s <= L; s++) {
+        const uint hs = 1u << (s - 1u);
+        for (uint b = gl_LocalInvocationID.x; b < N / 2u; b += 256u) {
+            const uint k = b & (hs - 1u);
+            const uint i0 = ((b >> (s - 1u)) << s) + k, i1 = i0 + hs;
+            const vec2 w = tw[k << (L - s)];
+            const vec2 x1 = sh[i1];
+            const vec2 t = vec2(w.x * x1.x - w.y * x1.y, w.x * x1.y + w.y * x1.x);
+            const vec2 u = sh[i0];
+            sh[i0] = u + t;
+            sh[i1] = u - t;
+        }
+        barrier();
+    }
+}
+
+float window(uint n, uint N) { return 0.5 - 0.5 * cos(TWO_PI * float(n) / float(N)); }
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint N = 512u << p.r, L = 9u + p.r, H = N / 2u, hop = N / 4u;
+    const uint F = 1u + p.T / hop;
+    const uint f = gl_WorkGroupID.x, e = gl_WorkGroupID.y;
+    uint fgBase = 0u;
+    for (uint q = 0u; q < p.r; q++) fgBase += p.cap * (1u + p.T / (128u << q)) * (512u << q);
+    fgBase += (e * F + f) * N;
+
+    for (uint k = tid; k < H; k += 256u) {
+        const float a = -TWO_PI * float(k) / float(N);
+        tw[k] = vec2(cos(a), sin(a));
+    }
+    for (uint n = tid; n < N; n += 256u) {
+        int u = int(f * hop + n) - int(H);
+        if (u < 0) u = -u;
+        if (u >= int(p.T)) u = 2 * int(p.T - 1u) - u;
+        const float w = window(n, N);
+        sh[bitfieldReverse(n) >> (32u - L)] = vec2(ar[p.yOff + e * p.as + uint(u)], ar[p.tOff + e * p.as + uint(u)]) * w;
+    }
+    fft(N, L);
+
+    vec2 gk[8];
+    float acc = 0.0;
+    for (uint j = 0u; j < 8u; j++) {
+        vec2 G = vec2(0.0);
+        const uint k = tid + 256u * j;
+        if (k <= H) {
+            const vec2 Z = sh[k], Zc = sh[(N - k) & (N - 1u)];
+            const vec2 Y = 0.5 * vec2(Z.x + Zc.x, Z.y - Zc.y);
+            const vec2 Tt = 0.5 * vec2(Z.y + Zc.y, -(Z.x - Zc.x));
+            const float py = dot(Y, Y), pt = dot(Tt, Tt);
+            const float m = sqrt(max(py, EPS)), mt = sqrt(max(pt, EPS));
+            const float d = m - mt;
+            acc += abs(d);
+            if (py >= EPS) G = (p.wgt * sign(d) / m) * Y;
+        }
+        gk[j] = G;
+    }
+    red[tid] = acc;
+    barrier(); // the reads of sh are done
+    for (uint j = 0u; j < 8u; j++) {
+        const uint n = tid + 256u * j;
+        if (n < N) sh[bitfieldReverse(n) >> (32u - L)] = vec2(gk[j].x, -gk[j].y); // conj(G); zero above N/2 (G = 0)
+    }
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (tid < s) red[tid] += red[tid + s];
+        barrier();
+    }
+    if (tid == 0u) part[p.pOff + e * F + f] = red[0];
+    fft(N, L);
+    for (uint n = tid; n < N; n += 256u) fg[fgBase + n] = sh[n].x * window(n, N);
+}

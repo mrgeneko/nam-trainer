@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
 // This file is compiled with -ffast-math. FFT: PFFFT (see third_party/pffft).
+#include <stdexcept>
+#include <string>
 #include "loss.h"
 
 #include <algorithm>
@@ -53,6 +55,7 @@ LossWork::~LossWork() {
 }
 
 void LossWork::reflectPad(const float* x, long T, long p) {
+	if (p >= T) throw std::runtime_error("loss: the spectral loss needs more than " + std::to_string(p) + " samples per example (got " + std::to_string(T) + ")");
 	pad_.resize(T + 2 * p);
 	for (long i = 0; i < p; i++) {
 		pad_[i] = x[p - i];
