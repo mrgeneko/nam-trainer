@@ -34,7 +34,7 @@ constexpr size_t ALIGN = 256; // byte alignment of every sub-range (storage buff
 constexpr uint32_t WG_CHUNK = 128;   // samples per chunk of the mixin bias and input gain partials (their CH)
 constexpr uint32_t WT_CHUNK = 1024;
 constexpr int SKIP_EVERY = 8; // layers per skip_sum dispatch (each runs beside the next layer's forward; 2-8 measure alike)  // samples per chunk of the weight-gradient partials (conv_bwd_wgrad_tile; 512-1024 fastest)
-using Push = std::array<uint32_t, 8>;
+using Push = std::array<uint32_t, 16>;
 
 uint32_t FB(float f) {
 	uint32_t u;
@@ -74,7 +74,7 @@ std::string shaderPath(const char* name) {
 	return std::string(dir ? dir : PNAM_GPU_SHADER_DIR) + "/" + name;
 }
 
-constexpr uint32_t PUSH_BYTES = 8 * sizeof(uint32_t);
+constexpr uint32_t PUSH_BYTES = sizeof(Push);
 
 Shared& shared() {
 	static Shared* s = [] {
@@ -137,7 +137,6 @@ struct Bind {
 	VkDeviceSize off;
 };
 Bind bind(const Arena& a, Ref r) { return {a.buf.b, r.off}; }
-Bind bindOff(const Arena& a, size_t byteOff) { return {a.buf.b, byteOff}; }
 
 // Records one command buffer, then submits and waits. Holds the GPU lock for its lifetime.
 class Batch {
@@ -440,6 +439,17 @@ private:
 	}
 	// byte offset of a sub-range of a half-capable array, floatOff elements in
 	Ref esub(Ref r, size_t elemOff, size_t n) const { return {r.off + elemOff * eb_, n}; }
+	// A view of an array of the arena from sub-range r: bound at the device's storage buffer offset alignment at or
+	// below r (a sub-range's offset is a multiple of its element size only), with the rest, in elements, for the shader
+	// to add to its indices (always even in half mode: the offsets are whole rows of an even channel count).
+	struct View {
+		Bind bind;
+		uint32_t shift;
+	};
+	View view(const Arena& a, Ref r) const {
+		const size_t al = shared().ctx.storageAlign, o = r.off - r.off % al;
+		return {{a.buf.b, o}, static_cast<uint32_t>((r.off - o) / eb_)};
+	}
 
 	void plan() {
 		build([](Arena& a, size_t n) {
@@ -622,12 +632,12 @@ private:
 	uint32_t nWChunks(uint32_t n) const { return n * wChunksPerEx(); }
 	// g[k][j][i] += sum over the batch of d[t][i] * x[t + k*dil][j], in two steps: wgradPart writes the chunk partial
 	// sums into ws, then reduce() adds the chunks into g.
-	void wgradPart(Batch& b, Bind d, Bind x, const Arena& ws, uint32_t dil, uint32_t K, uint32_t n) {
+	void wgradPart(Batch& b, Bind d, Bind x, uint32_t xShift, const Arena& ws, uint32_t dil, uint32_t K, uint32_t n) {
 		const uint32_t T = T_, c = c_, chunksPerEx = (T + WT_CHUNK - 1) / WT_CHUNK;
 		// tap blocks of at most 6 taps, output-channel blocks of 8; combos = c * channel blocks * tap blocks
 		const uint32_t KBn = (K + 5) / 6, KB = (K + KBn - 1) / KBn, combos = c * ((c + 7) / 8) * KBn;
 		const uint32_t NCw = std::min<uint32_t>(combos, 64);
-		b.dispatchAsync(wp_->wgradTile, {d, x, {ws.buf.b, 0}}, {T, dil, K, c, as_, chunksPerEx, KB, NCw}, nWChunks(n),
+		b.dispatchAsync(wp_->wgradTile, {d, x, {ws.buf.b, 0}}, {T, dil, K, c, as_, chunksPerEx, KB, NCw, xShift}, nWChunks(n),
 		                (combos + NCw - 1) / NCw);
 	}
 	// g += the sum over all chunks of values [off, off + W) of each chunk row (stride floats per row)
@@ -663,15 +673,16 @@ private:
 			                 static_cast<uint32_t>(L_[0].gm.off / sizeof(float)),
 			                 static_cast<uint32_t>(L_[0].bt.off / sizeof(float)), ls},
 			                (n * NL * 2 * c + 63) / 64, 1);
-			b.dispatchAsync(wp_->inputGain,
-			                {bind(aa_, inp_), bind(pa_, rech_), bindOff(aa_, esub(L_[0].x, padMax_ * c, T * c).off)},
-			                {T, c, as}, ((T * c + 1) / 2 + 63) / 64, n); // one invocation per pair of elements
+			const View x0 = view(aa_, esub(L_[0].x, padMax_ * c, T * c));
+			b.dispatchAsync(wp_->inputGain, {bind(aa_, inp_), bind(pa_, rech_), x0.bind},
+			                {T, c, as, x0.shift}, ((T * c + 1) / 2 + 63) / 64, n); // one invocation per pair of elements
 		});
 		// sk (+)= a_l0 + ... + a_{l1-1}
 		auto skipSum = [=, this](Batch& b, int l0, int l1) {
 			const uint32_t ls = static_cast<uint32_t>((L_[1].a.off - L_[0].a.off) / sizeof(float));
-			b.dispatchAsync(wp_->skipSum, {bind(aa_, L_[l0].a), bindOff(aa_, esub(sk_, (HK - 1) * c, T * c).off)},
-			                {T * c, as, ls, static_cast<uint32_t>(l1 - l0), l0 > 0 ? 1u : 0u}, ((T * c + 1) / 2 + 255) / 256, n);
+			const View sv = view(aa_, esub(sk_, (HK - 1) * c, T * c));
+			b.dispatchAsync(wp_->skipSum, {bind(aa_, L_[l0].a), sv.bind},
+			                {T * c, as, ls, static_cast<uint32_t>(l1 - l0), l0 > 0 ? 1u : 0u, sv.shift}, ((T * c + 1) / 2 + 255) / 256, n);
 		};
 		for (int i = 0; i < NL; i++) {
 			// conv + FiLM + mixin in one kernel: h = conv + mix*in, a = leaky(h*gm + bt), sk += a, and (not in the last
@@ -681,14 +692,14 @@ private:
 				const LayerRefs& L = L_[i];
 				const uint32_t K = KERNEL[i], dil = DILATION[i], pad = padOf(i);
 				const bool mixin = i < NL - 1;
-				const Ref xv = esub(L.x, (padMax_ - pad) * c, (pad + T) * c);
+				const View xv = view(aa_, esub(L.x, (padMax_ - pad) * c, (pad + T) * c));
 				// the last layer writes no x_{i+1}: bind its own input there (not written)
-				const Ref xn = esub(mixin ? L_[i + 1].x : L.x, padMax_ * c, T * c);
+				const View xn = view(aa_, esub(mixin ? L_[i + 1].x : L.x, padMax_ * c, T * c));
 				b.dispatchAsync(wp_->convFilm,
-				                {bindOff(aa_, xv.off), bind(pa_, L.wf), bind(pa_, L.bias), bind(aa_, L.hpre), bind(aa_, inp_),
+				                {xv.bind, bind(pa_, L.wf), bind(pa_, L.bias), bind(aa_, L.hpre), bind(aa_, inp_),
 				                 bind(aa_, L.gm), bind(aa_, L.bt), bind(pa_, L.mix), bind(aa_, L.a),
-				                 bind(pa_, L.l1f), bind(pa_, L.l1b), bindOff(aa_, xn.off)},
-				                {T, dil, K, c, as, mixin ? 1u : 0u}, convGroups(), n);
+				                 bind(pa_, L.l1f), bind(pa_, L.l1b), xn.bind},
+				                {T, dil, K, c, as, mixin ? 1u : 0u, xv.shift, xn.shift}, convGroups(), n);
 				// the skip sum of the previous SKIP_EVERY layers (done; this layer does not touch sk or their a)
 				if (i > 0 && i % SKIP_EVERY == 0) skipSum(b, i - SKIP_EVERY, i);
 			});
@@ -744,12 +755,12 @@ private:
 					reduce(b, wsA_, ghbias_, 1, nWChunks(n), W, HK * c);
 					reduce(b, wsA_, gscale_, 1, nWChunks(n), W, HK * c + 1);
 				}
-				const Ref dsRows = esub(dskip_, (HK - 1) * c, T * c);
+				const View dsRows = view(aa_, esub(dskip_, (HK - 1) * c, T * c));
 				b.dispatchAsync(wp_->mixinFilmBwd,
-				                {bind(aa_, dxs_), bind(pa_, L.l1t), bindOff(aa_, dsRows.off), bind(aa_, L.bt), bind(aa_, L.hpre),
+				                {bind(aa_, dxs_), bind(pa_, L.l1t), dsRows.bind, bind(aa_, L.bt), bind(aa_, L.hpre),
 				                 bind(aa_, inp_), bind(aa_, L.gm), bind(aa_, dh_), {wsB_.buf.b, 0}},
-				                {T, c, as, wcpe, mixin ? 1u : 0u}, nWChunks(n), 1);
-				if (mixin) wgradPart(b, bind(aa_, dxs_), bind(aa_, L.a), wsM_, 0, 1, n);
+				                {T, c, as, wcpe, mixin ? 1u : 0u, dsRows.shift}, nWChunks(n), 1);
+				if (mixin) wgradPart(b, bind(aa_, dxs_), bind(aa_, L.a), 0, wsM_, 0, 1, n);
 			});
 			g.push_back([=, this](Batch& b) { // B
 				const LayerRefs& L = L_[i];
@@ -761,8 +772,8 @@ private:
 				b.dispatchAsync(shared().chunkReduce, {{wsB_.buf.b, 0}, {fp_.buf.b, 0}},
 				                {wcpe, 5 * c, c, NL * 4 * c, 0, static_cast<uint32_t>(i) * 4 * c}, 4 * c, n);
 				const uint32_t K = KERNEL[i], dil = DILATION[i], pad = padOf(i);
-				const Ref xv = esub(L.x, (padMax_ - pad) * c, (pad + T) * c);
-				wgradPart(b, bind(aa_, dh_), bindOff(aa_, xv.off), wsA_, dil, K, n);
+				const View xv = view(aa_, esub(L.x, (padMax_ - pad) * c, (pad + T) * c));
+				wgradPart(b, bind(aa_, dh_), xv.bind, xv.shift, wsA_, dil, K, n);
 				b.dispatchAsync(wp_->convBwdDx, {bind(aa_, dh_), bind(pa_, L.wt), bind(aa_, dxs_), bind(aa_, dxs_)},
 				                {T, dil, K, c, as}, convGroups(), n);
 			});

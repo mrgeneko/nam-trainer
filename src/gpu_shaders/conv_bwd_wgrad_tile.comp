@@ -28,6 +28,7 @@ layout(push_constant) uniform P {
     uint chunksPerEx;  // chunks per example; a chunk is ceil(n / chunksPerEx) samples
     uint KB;           // taps per tap block (<= KBM)
     uint NCw;          // combos per workgroup (<= 256)
+    uint xo;           // elements added to x indices (the view is bound at the device's offset alignment)
 } p;
 
 shared float red[SL * 256];
@@ -64,7 +65,7 @@ void main() {
             }
             for (uint kk = 0; kk < KBM; kk++) {
                 if (kk < nk) {
-                    const float xv = LD(x, base + (r + (k0 + kk) * p.dil) * C + j);
+                    const float xv = LD(x, base + p.xo + (r + (k0 + kk) * p.dil) * C + j);
                     for (uint ii = 0; ii < IB; ii++) acc[kk][ii] += xv * dv[ii];
                 }
             }
