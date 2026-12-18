@@ -66,6 +66,7 @@ private:
 		long cap = 0;
 	};
 	std::map<std::pair<int, long>, BatchSlot> batchTiers_;
+	std::map<std::pair<int, long>, long> maxExamples_; // per (tier, length): examples one GPU step takes (buffer limit)
 	std::vector<std::unique_ptr<Worker>> workers_;
 	std::barrier<> go_, done_;
 	std::function<void(Worker&, long)> job_;

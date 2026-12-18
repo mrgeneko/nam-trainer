@@ -138,6 +138,21 @@ std::vector<Target> Engine::prepare(const Batch& b, const LossConfig& cfg) {
 	return t;
 }
 
+// the mean over the batch of the pre-emphasised targets' energies (what meanEnergy() gives, without the spectra)
+static double meanTargetEnergy(const Batch& b, const LossConfig& cfg) {
+	const float c = cfg.preEmph > 0 ? cfg.preEmph : 0.f;
+	const long skip = cfg.preEmph > 0 ? 1 : 0;
+	double sum = 0;
+	for (long e = 0; e < b.B; e++) {
+		const float* t = &b.target[e * b.T];
+		for (long i = 0; i + skip < b.T; i++) {
+			const float v = t[i + skip] - c * t[i];
+			sum += static_cast<double>(v) * v;
+		}
+	}
+	return sum / static_cast<double>(b.B);
+}
+
 static double meanEnergy(const std::vector<Target>& t) {
 	double s = 0;
 	for (const auto& x : t) s += x.energy;
@@ -159,16 +174,39 @@ double Engine::step(const std::vector<std::vector<float>>& w, const Batch& b, co
 		grad.resize(NT);
 		std::vector<double> loss(static_cast<size_t>(NT) * b.B, 0);
 		const long N = b.lead + b.T;
-		std::vector<gpu::StepJob> jobs;
-		for (int i = NT - 1; i >= 0; i--) { // widest tier first, as below
-			grad[i].assign(lo_[i].total, 0.f);
-			jobs.push_back({&batchTier(i, N, b.B), w[i].data(), grad[i].data()});
-		}
+		for (int i = 0; i < NT; i++) grad[i].assign(lo_[i].total, 0.f);
 		if (b.B <= 64 && !std::getenv("PNAM_CPU_LOSS")) {
-			// the loss on the GPU too: forward, loss and backward in one submission (PNAM_CPU_LOSS=1: the CPU loss below)
-			const gpu::LossSpec spec{cfg.mse, cfg.preEmph, cfg.floor, cfg.mrstftWeight};
-			return gpu::stepTogetherGpuLoss(jobs, b.B, b.audio.data(), b.knobs.data(), P, b.lead, b.T, b.target.data(), spec);
+			// the loss on the GPU too: forward, loss and backward in one submission (PNAM_CPU_LOSS=1: the CPU loss below).
+			// A step whose activations do not fit one device buffer (4 GiB: batch 64 of 48000 samples does not) is split
+			// into sub-batches; the loss divides by the whole batch's size and mean target energy, which they are given.
+			long m = b.B;
+			for (int i = 0; i < NT; i++) {
+				auto it = maxExamples_.find({i, N});
+				if (it == maxExamples_.end())
+					it = maxExamples_.emplace(std::make_pair(i, N), gpu::maxExamples(lo_[i], static_cast<size_t>(N))).first;
+				m = std::min(m, it->second);
+			}
+			if (const char* e = std::getenv("PNAM_GPU_MAX_EXAMPLES")) m = std::max(1L, std::min(m, std::atol(e))); // (tests)
+			gpu::LossSpec spec{cfg.mse, cfg.preEmph, cfg.floor, cfg.mrstftWeight};
+			const long parts = (b.B + m - 1) / m, per = (b.B + parts - 1) / parts;
+			if (parts > 1) {
+				spec.batchTotal = b.B;
+				spec.meanEnergy = meanTargetEnergy(b, cfg);
+			}
+			double total = 0;
+			for (long s = 0; s < b.B; s += per) {
+				const long mm = std::min(per, b.B - s);
+				std::vector<gpu::StepJob> jobs;
+				for (int i = NT - 1; i >= 0; i--) // widest tier first
+					jobs.push_back({&batchTier(i, N, mm), w[i].data(), grad[i].data()});
+				total += gpu::stepTogetherGpuLoss(jobs, mm, b.audio.data() + s * N, b.knobs.data() + s * P, P, b.lead, b.T,
+				                                  b.target.data() + s * b.T, spec);
+			}
+			return total;
 		}
+		std::vector<gpu::StepJob> jobs;
+		for (int i = NT - 1; i >= 0; i--) // widest tier first, as below
+			jobs.push_back({&batchTier(i, N, b.B), w[i].data(), grad[i].data()});
 		prepared = std::async(std::launch::async, [&] { return prepare(b, cfg); });
 		gpu::stepTogether(jobs, b.B, b.audio.data(), b.knobs.data(), P,
 		                  [&](const std::vector<const float*>& y, const std::vector<float*>& dy) {
