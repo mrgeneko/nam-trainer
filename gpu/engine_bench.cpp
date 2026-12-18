@@ -60,9 +60,12 @@ int main(int argc, char** argv) {
 	std::vector<std::vector<float>> g;
 	auto now = [] { return std::chrono::steady_clock::now(); };
 	auto ms = [](auto a, auto b) { return std::chrono::duration<double>(b - a).count() * 1e3; };
-	for (int r = 0; r < 3; r++) e.step(w, train, cfg, g);
+	// warm up for a while first (WARM seconds, default 2): the GPU's clocks need about that long under load, and a
+	// short run measures them still ramping up
+	const double warm = std::getenv("WARM") ? std::atof(std::getenv("WARM")) : 2.0;
+	for (const auto t0 = now(); ms(t0, now()) < warm * 1e3 || false;) e.step(w, train, cfg, g);
 	std::vector<double> st;
-	for (int r = 0; r < 10; r++) {
+	for (int r = 0; r < 40; r++) {
 		const auto t0 = now();
 		e.step(w, train, cfg, g);
 		st.push_back(ms(t0, now()));
