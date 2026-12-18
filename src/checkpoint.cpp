@@ -41,6 +41,7 @@ void saveCheckpoint(const std::string& path, const Checkpoint& c) {
 	s.set("t_max", Json(c.sched.tMax)).set("t_cur", Json(c.sched.tCur)).set("t_i", Json(c.sched.tI));
 	s.set("last_epoch", Json(c.sched.lastEpoch)).set("base_lr", pair(c.sched.baseLr));
 	s.set("last_lr", pair(c.sched.lastLr));
+	s.set("gamma", Json(c.sched.gamma)); // --lr-gamma; absent in checkpoints written before it was saved (cosine runs)
 	h.set("scheduler", s);
 	h.set("torch_rng", Json(c.torchRng)).set("numpy_rng", Json(c.numpyRng));
 	h.set("capture_chain", c.captureChain).set("args", c.args);
@@ -104,6 +105,7 @@ Checkpoint loadCheckpoint(const std::string& path) {
 	c.sched.lastEpoch = static_cast<long>(s.at("last_epoch").asNumber());
 	getPair(s.at("base_lr"), c.sched.baseLr);
 	getPair(s.at("last_lr"), c.sched.lastLr);
+	if (const Json* g = s.find("gamma")) c.sched.gamma = g->asNumber();
 	c.torchRng = h.at("torch_rng").asString();
 	c.numpyRng = h.at("numpy_rng").asString();
 	c.captureChain = h.at("capture_chain");
