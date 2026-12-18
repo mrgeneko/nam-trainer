@@ -2,9 +2,11 @@
 // Backward convolution, input gradient, for B examples (group y = example). Uses the transposed weights wt
 // (wt[(k*C+i)*C+j] = wf[((K-1-k)*C+j)*C+i], built on the host):
 //   dx[t][j] = init[t][j] + sum_k sum_i wt[k][i][j] * dh[t + k*dil][i]
-// init and dx may be the same memory (accumulate in place): each invocation reads init and writes dx only at its own
-// element, and the buffers are not declared restrict.
+// One invocation per sample computes all CS channels (CS = the channel count, a specialization constant), as
+// conv_film_fwd.comp. init and dx may be the same memory (accumulate in place): each invocation reads init and writes
+// dx only at its own row, and the buffers are not declared restrict.
 layout(local_size_x = 64) in;
+layout(constant_id = 0) const uint CS = 8;
 
 layout(std430, binding = 0) readonly buffer Dh   { float dh[];   }; // [n + pad][C] per example
 layout(std430, binding = 1) readonly buffer Wt   { float wt[];   }; // [K][C][C] (k, i, j)
@@ -15,23 +17,24 @@ layout(push_constant) uniform P {
     uint n;
     uint dil;
     uint K;
-    uint C;
+    uint C; // == CS
     uint as;
 } p;
 
 void main() {
-    uint idx = gl_GlobalInvocationID.x;
-    if (idx >= p.n * p.C) return;
+    uint t = gl_GlobalInvocationID.x;
+    if (t >= p.n) return;
     uint base = gl_WorkGroupID.y * p.as;
-    uint t = idx / p.C;
-    uint j = idx % p.C;
-    float acc = init[base + idx];
+    uint o = base + t * CS;
+    float acc[CS];
+    for (uint j = 0; j < CS; j++) acc[j] = init[o + j];
     for (uint k = 0; k < p.K; k++) {
-        uint drow = base + (t + k * p.dil) * p.C;
-        uint wbase = k * p.C * p.C + j;
-        for (uint i = 0; i < p.C; i++) {
-            acc += wt[wbase + i * p.C] * dh[drow + i];
+        uint drow = base + (t + k * p.dil) * CS;
+        uint wb = k * CS * CS;
+        for (uint i = 0; i < CS; i++) {
+            float dv = dh[drow + i];
+            for (uint j = 0; j < CS; j++) acc[j] += wt[wb + i * CS + j] * dv;
         }
     }
-    dx[base + idx] = acc;
+    for (uint j = 0; j < CS; j++) dx[o + j] = acc[j];
 }

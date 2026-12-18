@@ -242,7 +242,9 @@ inline void destroy(const Ctx& c, Buf& b) {
 	vkFreeMemory(c.dev, b.m, nullptr);
 }
 
-inline Pipe makePipe(const Ctx& c, const char* spvPath, uint32_t nbind, uint32_t pushBytes) {
+// spec0: when given, the value of specialization constant 0 (constant_id = 0, a 32-bit uint)
+inline Pipe makePipe(const Ctx& c, const char* spvPath, uint32_t nbind, uint32_t pushBytes,
+                     const uint32_t* spec0 = nullptr) {
 	Pipe p;
 	p.nbind = nbind;
 	std::vector<VkDescriptorSetLayoutBinding> binds(nbind);
@@ -268,6 +270,9 @@ inline Pipe makePipe(const Ctx& c, const char* spvPath, uint32_t nbind, uint32_t
 	cpci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
 	cpci.stage.module = p.sm;
 	cpci.stage.pName = "main";
+	const VkSpecializationMapEntry specEntry{0, 0, sizeof(uint32_t)};
+	const VkSpecializationInfo specInfo{1, &specEntry, sizeof(uint32_t), spec0};
+	if (spec0) cpci.stage.pSpecializationInfo = &specInfo;
 	cpci.layout = p.pl;
 	VK(vkCreateComputePipelines(c.dev, VK_NULL_HANDLE, 1, &cpci, nullptr, &p.p));
 	return p;

@@ -17,6 +17,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <map>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -47,11 +48,16 @@ int padMaxOf() {
 }
 
 // ---- shared device, pipelines and the GPU lock (one device, one queue) ----
+// the kernels specialized for the channel count (specialization constant 0), built once per width
+struct WidthPipes {
+	vku::Pipe convFilm, convBwdDx, wgradTile;
+};
 struct Shared {
 	vku::Ctx ctx;
 	std::mutex mu;
-	vku::Pipe convFilm, convRes, convBwdDx, wgradTile, chunkReduce, mixinFilmBwd, gainGradPart, headFwd, headDskip,
-	    headPart, inputGain;
+	vku::Pipe chunkReduce, mixinFilmBwd, gainGradPart, headFwd, headDskip, headPart, inputGain;
+	std::mutex widthMu;
+	std::map<uint32_t, WidthPipes> byWidth; // node-based: references stay valid as widths are added
 };
 
 #ifndef PNAM_GPU_SHADER_DIR
@@ -70,10 +76,6 @@ Shared& shared() {
 		auto* sh = new Shared;
 		vku::init(sh->ctx);
 		auto& c = sh->ctx;
-		sh->convFilm = vku::makePipe(c, shaderPath("conv_film_fwd.spv").c_str(), 10, PUSH_BYTES);
-		sh->convRes = vku::makePipe(c, shaderPath("conv_res_fwd.spv").c_str(), 5, PUSH_BYTES);
-		sh->convBwdDx = vku::makePipe(c, shaderPath("conv_bwd_dx.spv").c_str(), 4, PUSH_BYTES);
-		sh->wgradTile = vku::makePipe(c, shaderPath("conv_bwd_wgrad_tile.spv").c_str(), 3, PUSH_BYTES);
 		sh->chunkReduce = vku::makePipe(c, shaderPath("chunk_reduce.spv").c_str(), 2, PUSH_BYTES);
 		sh->mixinFilmBwd = vku::makePipe(c, shaderPath("mixin_film_bwd.spv").c_str(), 9, PUSH_BYTES);
 		sh->gainGradPart = vku::makePipe(c, shaderPath("input_gain_grad_part.spv").c_str(), 3, PUSH_BYTES);
@@ -84,6 +86,20 @@ Shared& shared() {
 		return sh;
 	}();
 	return *s;
+}
+
+const WidthPipes& widthPipes(uint32_t C) {
+	Shared& sh = shared();
+	std::lock_guard<std::mutex> lk(sh.widthMu);
+	auto it = sh.byWidth.find(C);
+	if (it == sh.byWidth.end()) {
+		WidthPipes w;
+		w.convFilm = vku::makePipe(sh.ctx, shaderPath("conv_film_fwd.spv").c_str(), 13, PUSH_BYTES, &C);
+		w.convBwdDx = vku::makePipe(sh.ctx, shaderPath("conv_bwd_dx.spv").c_str(), 4, PUSH_BYTES, &C);
+		w.wgradTile = vku::makePipe(sh.ctx, shaderPath("conv_bwd_wgrad_tile.spv").c_str(), 3, PUSH_BYTES, &C);
+		it = sh.byWidth.emplace(C, w).first;
+	}
+	return it->second;
 }
 
 // ---- arenas: one device buffer per kind, sub-ranges by byte offset ----
@@ -216,6 +232,7 @@ public:
 	      D_(lo.D), padMax_(padMaxOf()) {
 		if (c_ < 1) throw std::runtime_error("gpu tier: no channels");
 		if (cap_ < 1) throw std::runtime_error("gpu tier: capacity must be at least 1");
+		wp_ = &widthPipes(static_cast<uint32_t>(c_));
 		plan();
 	}
 
@@ -297,6 +314,7 @@ private:
 	int padMax_;
 	uint32_t as_ = 0; // per-example stride of the activation arena, floats
 	uint32_t n_ = 0;  // examples in the current batch (begin)
+	const WidthPipes* wp_ = nullptr; // the kernels specialized for c_
 	size_t paBytes_ = 0, aaBytesOne_ = 0;
 
 	// device-local. Chunk partial sums, one buffer per gradient that can be in flight at the same time:
@@ -505,8 +523,9 @@ private:
 		if (y) std::memcpy(y, yOut_.data(), static_cast<size_t>(n_) * T_ * sizeof(float));
 	}
 
-	// workgroups along x of conv_film_fwd and conv_bwd_dx: one invocation per output element, 64 per workgroup
-	uint32_t convGroups() const { return (T_ * c_ + 63) / 64; }
+	// workgroups along x of conv_film_fwd and conv_bwd_dx: one invocation per sample (all channels), 64
+	// per workgroup
+	uint32_t convGroups() const { return (T_ + 63) / 64; }
 	// chunk counts over the batch: the 128-sample chunks of the input gain partials, and the 1024-sample chunks of the
 	// weight-gradient partials and of the fused mixin + FiLM backward
 	uint32_t chunksPerEx() const { return (T_ + WG_CHUNK - 1) / WG_CHUNK; }
@@ -520,7 +539,7 @@ private:
 		// tap blocks of at most 6 taps, output-channel blocks of 8; combos = c * channel blocks * tap blocks
 		const uint32_t KBn = (K + 5) / 6, KB = (K + KBn - 1) / KBn, combos = c * ((c + 7) / 8) * KBn;
 		const uint32_t NCw = std::min<uint32_t>(combos, 64);
-		b.dispatchAsync(shared().wgradTile, {d, x, {ws.buf.b, 0}}, {T, dil, K, c, as_, chunksPerEx, KB, NCw}, nWChunks(n),
+		b.dispatchAsync(wp_->wgradTile, {d, x, {ws.buf.b, 0}}, {T, dil, K, c, as_, chunksPerEx, KB, NCw}, nWChunks(n),
 		                (combos + NCw - 1) / NCw);
 	}
 	// g += the sum over all chunks of values [off, off + W) of each chunk row (stride floats per row)
@@ -528,7 +547,7 @@ private:
 		b.dispatchAsync(shared().chunkReduce, {{ws.buf.b, 0}, bind(pa_, g)}, {chunks, stride, off, 0, 1, 0}, W, 1);
 	}
 
-	// Groups: transfers; x0 = rech * input; per layer conv + FiLM, then the mixin; the head; the output copy.
+	// Groups: transfers; x0 = rech * input; per layer conv + FiLM + mixin (one kernel); the head; the output copy.
 	Groups forwardGroupsImpl() {
 		const uint32_t T = T_, c = c_, as = as_, n = n_;
 		Groups g;
@@ -559,26 +578,23 @@ private:
 			                {T, c, as}, (T * c + 63) / 64, n);
 		});
 		for (int i = 0; i < NL; i++) {
-			// conv + FiLM in one kernel: h = conv + mix*in, a = leaky(h*gm + bt), sk += a. The conv reads x from
-			// (padMax - pad) so that tap k of sample t is storage row t + k*dil.
+			// conv + FiLM + mixin in one kernel: h = conv + mix*in, a = leaky(h*gm + bt), sk += a, and (not in the last
+			// layer) x_{i+1} = x_i + conv1x1(a) + bias. The conv reads x from (padMax - pad) so that tap k of sample t
+			// is storage row t + k*dil; the last tap is x_i at t.
 			g.push_back([=, this](Batch& b) {
 				const LayerRefs& L = L_[i];
 				const uint32_t K = KERNEL[i], dil = DILATION[i], pad = padOf(i);
+				const bool mixin = i < NL - 1;
 				const Ref xv = sub(L.x, (padMax_ - pad) * c, (pad + T) * c);
-				b.dispatchAsync(shared().convFilm,
+				// the last layer writes no x_{i+1}: bind its own input there (not written)
+				const Ref xn = sub(mixin ? L_[i + 1].x : L.x, padMax_ * c, T * c);
+				b.dispatchAsync(wp_->convFilm,
 				                {bindOff(aa_, xv.off), bind(pa_, L.wf), bind(pa_, L.bias), bind(aa_, L.hpre), bind(aa_, inp_),
 				                 bind(aa_, L.gm), bind(aa_, L.bt), bind(pa_, L.mix), bind(aa_, L.a),
-				                 bindOff(aa_, sub(sk_, (HK - 1) * c, T * c).off)},
-				                {T, dil, K, c, as}, convGroups(), n);
+				                 bindOff(aa_, sub(sk_, (HK - 1) * c, T * c).off), bind(pa_, L.l1f), bind(pa_, L.l1b),
+				                 bindOff(aa_, xn.off)},
+				                {T, dil, K, c, as, mixin ? 1u : 0u}, convGroups(), n);
 			});
-			if (i < NL - 1) // mixin: x_{i+1} = x_i + conv1x1(a) + bias, in one kernel
-				g.push_back([=, this](Batch& b) {
-					const LayerRefs& L = L_[i];
-					const Ref xr = sub(L.x, padMax_ * c, T * c), xn = sub(L_[i + 1].x, padMax_ * c, T * c);
-					b.dispatchAsync(shared().convRes,
-					                {bind(aa_, L.a), bind(pa_, L.l1f), bind(pa_, L.l1b), bindOff(aa_, xr.off), bindOff(aa_, xn.off)},
-					                {T, c, as}, (T * c + 63) / 64, n);
-				});
 		}
 		g.push_back([=, this](Batch& b) {
 			b.dispatchAsync(shared().headFwd, {bind(aa_, sk_), bind(pa_, hw_), bind(aa_, yRaw_), bind(aa_, yOut_d_)},
@@ -657,7 +673,7 @@ private:
 				const uint32_t K = KERNEL[i], dil = DILATION[i], pad = padOf(i);
 				const Ref xv = sub(L.x, (padMax_ - pad) * c, (pad + T) * c);
 				wgradPart(b, bind(aa_, dh_), bindOff(aa_, xv.off), wsA_, dil, K, n);
-				b.dispatchAsync(shared().convBwdDx, {bind(aa_, dh_), bind(pa_, L.wt), bind(aa_, dxs_), bind(aa_, dxs_)},
+				b.dispatchAsync(wp_->convBwdDx, {bind(aa_, dh_), bind(pa_, L.wt), bind(aa_, dxs_), bind(aa_, dxs_)},
 				                {T, dil, K, c, as}, convGroups(), n);
 			});
 		}

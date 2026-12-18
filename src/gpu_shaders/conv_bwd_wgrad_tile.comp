@@ -5,8 +5,10 @@
 // The NCw combos of a workgroup each have G = 256/NCw threads, which split the chunk's samples between them; each
 // thread keeps its combo's KB*IB sums in registers, reading d and x straight from memory (neighbouring lanes read
 // neighbouring channels of the same or the next sample). The G partial sums are added in shared memory at the end.
-// chunk_reduce.comp then adds the chunks. Any C; K up to KBM * (number of tap blocks).
+// chunk_reduce.comp then adds the chunks. Any C; K up to KBM * (number of tap blocks). CS (the channel count) is a
+// specialization constant: the index math folds and the channel-block guards resolve at pipeline creation.
 layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint CS = 8;
 const uint IB = 8;  // output channels per thread
 const uint KBM = 6; // taps per thread, at most
 const uint SL = 8;  // accumulator slots combined per round of the final sum
@@ -19,7 +21,7 @@ layout(push_constant) uniform P {
     uint n;            // samples per example
     uint dil;
     uint K;
-    uint C;
+    uint C;            // == CS
     uint as;           // per-example stride of the activation arena (floats)
     uint chunksPerEx;  // chunks per example; a chunk is ceil(n / chunksPerEx) samples
     uint KB;           // taps per tap block (<= KBM)
@@ -29,7 +31,7 @@ layout(push_constant) uniform P {
 shared float red[SL * 256];
 
 void main() {
-    const uint C = p.C, lid = gl_LocalInvocationID.x;
+    const uint C = CS, lid = gl_LocalInvocationID.x;
     const uint ch = gl_WorkGroupID.x;
     const uint b = ch / p.chunksPerEx, cIdx = ch % p.chunksPerEx;
     const uint CH = (p.n + p.chunksPerEx - 1) / p.chunksPerEx;
