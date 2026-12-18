@@ -31,7 +31,8 @@ constexpr int HK = HEAD_KERNEL;
 static_assert(HK == 16, "head_bwd_part.comp keeps HEAD_KERNEL (HKM) sums per thread: update it with HEAD_KERNEL");
 constexpr size_t ALIGN = 256; // byte alignment of every sub-range (storage buffer offset alignment)
 constexpr uint32_t WG_CHUNK = 128;   // samples per chunk of the mixin bias and input gain partials (their CH)
-constexpr uint32_t WT_CHUNK = 1024;  // samples per chunk of the weight-gradient partials (conv_bwd_wgrad_tile; 512-1024 fastest)
+constexpr uint32_t WT_CHUNK = 1024;
+constexpr int SKIP_EVERY = 8; // layers per skip_sum dispatch (each runs beside the next layer's forward; 2-8 measure alike)  // samples per chunk of the weight-gradient partials (conv_bwd_wgrad_tile; 512-1024 fastest)
 using Push = std::array<uint32_t, 8>;
 
 uint32_t FB(float f) {
@@ -50,12 +51,12 @@ int padMaxOf() {
 // ---- shared device, pipelines and the GPU lock (one device, one queue) ----
 // the kernels specialized for the channel count (specialization constant 0), built once per width
 struct WidthPipes {
-	vku::Pipe convFilm, convBwdDx, wgradTile;
+	vku::Pipe convFilm, convBwdDx, wgradTile, mixinFilmBwd;
 };
 struct Shared {
 	vku::Ctx ctx;
 	std::mutex mu;
-	vku::Pipe chunkReduce, mixinFilmBwd, gainGradPart, headFwd, headDskip, headPart, inputGain;
+	vku::Pipe skipSum, chunkReduce, gainGradPart, headFwd, headDskip, headPart, inputGain;
 	std::mutex widthMu;
 	std::map<uint32_t, WidthPipes> byWidth; // node-based: references stay valid as widths are added
 };
@@ -76,8 +77,8 @@ Shared& shared() {
 		auto* sh = new Shared;
 		vku::init(sh->ctx);
 		auto& c = sh->ctx;
+		sh->skipSum = vku::makePipe(c, shaderPath("skip_sum.spv").c_str(), 2, PUSH_BYTES);
 		sh->chunkReduce = vku::makePipe(c, shaderPath("chunk_reduce.spv").c_str(), 2, PUSH_BYTES);
-		sh->mixinFilmBwd = vku::makePipe(c, shaderPath("mixin_film_bwd.spv").c_str(), 9, PUSH_BYTES);
 		sh->gainGradPart = vku::makePipe(c, shaderPath("input_gain_grad_part.spv").c_str(), 3, PUSH_BYTES);
 		sh->headFwd = vku::makePipe(c, shaderPath("head_fwd.spv").c_str(), 4, PUSH_BYTES);
 		sh->headDskip = vku::makePipe(c, shaderPath("head_bwd_dskip.spv").c_str(), 3, PUSH_BYTES);
@@ -94,9 +95,10 @@ const WidthPipes& widthPipes(uint32_t C) {
 	auto it = sh.byWidth.find(C);
 	if (it == sh.byWidth.end()) {
 		WidthPipes w;
-		w.convFilm = vku::makePipe(sh.ctx, shaderPath("conv_film_fwd.spv").c_str(), 13, PUSH_BYTES, &C);
+		w.convFilm = vku::makePipe(sh.ctx, shaderPath("conv_film_fwd.spv").c_str(), 12, PUSH_BYTES, &C);
 		w.convBwdDx = vku::makePipe(sh.ctx, shaderPath("conv_bwd_dx.spv").c_str(), 4, PUSH_BYTES, &C);
 		w.wgradTile = vku::makePipe(sh.ctx, shaderPath("conv_bwd_wgrad_tile.spv").c_str(), 3, PUSH_BYTES, &C);
+		w.mixinFilmBwd = vku::makePipe(sh.ctx, shaderPath("mixin_film_bwd.spv").c_str(), 9, PUSH_BYTES, &C);
 		it = sh.byWidth.emplace(C, w).first;
 	}
 	return it->second;
@@ -387,6 +389,9 @@ private:
 		pa_.top = aa_.top = 0;
 		build([](Arena& a, size_t n) { return take(a, n); });
 		if (pa_.top != paBytes || aa_.top != aaOne) throw std::logic_error("gpu tier: arena plan mismatch");
+		for (int i = 1; i < NL; i++) // skip_sum.comp steps through the layers' activations at one stride
+			if (L_[i].a.off - L_[i - 1].a.off != L_[1].a.off - L_[0].a.off)
+				throw std::logic_error("gpu tier: the layers' activations are not at a fixed stride");
 		paBytes_ = paBytes;
 		aaBytesOne_ = (aaOne + ALIGN - 1) / ALIGN * ALIGN;
 		as_ = static_cast<uint32_t>(aaBytesOne_ / sizeof(float));
@@ -547,16 +552,18 @@ private:
 		b.dispatchAsync(shared().chunkReduce, {{ws.buf.b, 0}, bind(pa_, g)}, {chunks, stride, off, 0, 1, 0}, W, 1);
 	}
 
-	// Groups: transfers; x0 = rech * input; per layer conv + FiLM + mixin (one kernel); the head; the output copy.
+	// Groups: transfers; x0 = rech * input; per layer conv + FiLM + mixin (one kernel); the skip sum; the head; the output
+	// copy.
 	Groups forwardGroupsImpl() {
 		const uint32_t T = T_, c = c_, as = as_, n = n_;
 		Groups g;
 		g.push_back([=, this](Batch& b) {
 			b.copyAsync(paStage_.b, pa_.buf.b, {{0, 0, paBytes_}});
 			// zero what is read before it is written: the front pad (history) of every layer's input, and the skip
-			// accumulator; every other activation is fully written by its kernel
+			// accumulator's front pad (the head's history; skip_sum writes the rest); every other activation is fully
+			// written by its kernel
 			for (uint32_t e = 0; e < n; e++) {
-				b.fill(aa_, aaOff(sk_, e), sk_.n * sizeof(float));
+				b.fill(aa_, aaOff(sk_, e), static_cast<size_t>(HK - 1) * c * sizeof(float));
 				for (int l = 0; l < NL; l++) b.fill(aa_, aaOff(L_[l].x, e), static_cast<size_t>(padMax_) * c * sizeof(float));
 			}
 			std::vector<VkBufferCopy> rc;
@@ -577,6 +584,12 @@ private:
 			                {bind(aa_, inp_), bind(pa_, rech_), bindOff(aa_, sub(L_[0].x, padMax_ * c, T * c).off)},
 			                {T, c, as}, (T * c + 63) / 64, n);
 		});
+		// sk (+)= a_l0 + ... + a_{l1-1}
+		auto skipSum = [=, this](Batch& b, int l0, int l1) {
+			const uint32_t ls = static_cast<uint32_t>((L_[1].a.off - L_[0].a.off) / sizeof(float));
+			b.dispatchAsync(shared().skipSum, {bind(aa_, L_[l0].a), bindOff(aa_, sub(sk_, (HK - 1) * c, T * c).off)},
+			                {T * c, as, ls, static_cast<uint32_t>(l1 - l0), l0 > 0 ? 1u : 0u}, (T * c + 255) / 256, n);
+		};
 		for (int i = 0; i < NL; i++) {
 			// conv + FiLM + mixin in one kernel: h = conv + mix*in, a = leaky(h*gm + bt), sk += a, and (not in the last
 			// layer) x_{i+1} = x_i + conv1x1(a) + bias. The conv reads x from (padMax - pad) so that tap k of sample t
@@ -591,11 +604,13 @@ private:
 				b.dispatchAsync(wp_->convFilm,
 				                {bindOff(aa_, xv.off), bind(pa_, L.wf), bind(pa_, L.bias), bind(aa_, L.hpre), bind(aa_, inp_),
 				                 bind(aa_, L.gm), bind(aa_, L.bt), bind(pa_, L.mix), bind(aa_, L.a),
-				                 bindOff(aa_, sub(sk_, (HK - 1) * c, T * c).off), bind(pa_, L.l1f), bind(pa_, L.l1b),
-				                 bindOff(aa_, xn.off)},
+				                 bind(pa_, L.l1f), bind(pa_, L.l1b), bindOff(aa_, xn.off)},
 				                {T, dil, K, c, as, mixin ? 1u : 0u}, convGroups(), n);
+				// the skip sum of the previous SKIP_EVERY layers (done; this layer does not touch sk or their a)
+				if (i > 0 && i % SKIP_EVERY == 0) skipSum(b, i - SKIP_EVERY, i);
 			});
 		}
+		g.push_back([=, this](Batch& b) { skipSum(b, (NL - 1) / SKIP_EVERY * SKIP_EVERY, NL); });
 		g.push_back([=, this](Batch& b) {
 			b.dispatchAsync(shared().headFwd, {bind(aa_, sk_), bind(pa_, hw_), bind(aa_, yRaw_), bind(aa_, yOut_d_)},
 			                {T, c, HK, FB(hbias_), FB(headScale_), as}, (T + 63) / 64, n);
@@ -655,7 +670,7 @@ private:
 					reduce(b, wsA_, gscale_, 1, nWChunks(n), W, HK * c + 1);
 				}
 				const Ref dsRows = sub(dskip_, (HK - 1) * c, T * c);
-				b.dispatchAsync(shared().mixinFilmBwd,
+				b.dispatchAsync(wp_->mixinFilmBwd,
 				                {bind(aa_, dxs_), bind(pa_, L.l1t), bindOff(aa_, dsRows.off), bind(aa_, L.a), bind(aa_, L.hpre),
 				                 bind(aa_, inp_), bind(aa_, L.gm), bind(aa_, dh_), {wsB_.buf.b, 0}},
 				                {T, c, as, wcpe, mixin ? 1u : 0u}, nWChunks(n), 1);

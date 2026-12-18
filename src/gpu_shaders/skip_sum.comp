@@ -1,0 +1,26 @@
+#version 450
+// The skip accumulator for B examples (group y = example), a few layers at a time: sk[e] (+)= a_l0[e] + ... + a_{l0+L-1}[e],
+// added in layer order (as a per-layer sk += a would), so the result is the same. The first call starts from 0
+// (accumulate = 0). The layers' activations sit at a fixed stride ls (floats) in the activation arena, from the bound
+// offset of layer l0's.
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer A    { float a[];  }; // layer l, example e: [n][C] at e*as + l*ls
+layout(std430, binding = 1) buffer Sk  { float sk[]; }; // [n][C] per example
+
+layout(push_constant) uniform P {
+    uint count; // n * C
+    uint as;    // per-example stride of the activation arena (floats)
+    uint ls;    // stride between layers' activations (floats)
+    uint L;     // layers
+    uint accumulate;
+} p;
+
+void main() {
+    const uint idx = gl_GlobalInvocationID.x;
+    if (idx >= p.count) return;
+    const uint base = gl_WorkGroupID.y * p.as + idx;
+    float s = p.accumulate != 0u ? sk[base] : 0.0;
+    for (uint l = 0; l < p.L; l++) s += a[base + l * p.ls];
+    sk[base] = s;
+}
