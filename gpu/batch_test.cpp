@@ -65,12 +65,22 @@ int main() {
 
 			// GPU: the whole batch in one call
 			auto gpu = pnam::gpu::makeGpuTier(lo, T, B);
+			{
+				// warm-up step on the same tier with other data, so the checked step runs on stale buffers
+				std::vector<float> a2(B * T), k2(B * lo.P), g2(lo.total, 0.f);
+				for (auto& v : a2) v = 0.9f * U(rng);
+				for (auto& v : k2) v = U(rng);
+				gpu->stepBatch(static_cast<long>(B), w.data(), a2.data(), k2.data(), lo.P,
+				               [&](const float* y, float* dy) {
+					               for (size_t i = 0; i < B * T; i++) dy[i] = 0.5f * y[i];
+				               },
+				               g2.data());
+			}
 			std::vector<float> gGpu(lo.total, 0.f);
 			std::vector<double> lGpu(B, 0.0);
 			gpu->stepBatch(static_cast<long>(B), w.data(), audio.data(), knobs.data(), lo.P,
-			               [&](long e, const float* y, float* dy) {
-				               lGpu[e] = lossFor(static_cast<size_t>(e), y, dy);
-				               return lGpu[e];
+			               [&](const float* y, float* dy) {
+				               for (size_t e = 0; e < B; e++) lGpu[e] = lossFor(e, y + e * T, dy + e * T);
 			               },
 			               gGpu.data());
 

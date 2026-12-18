@@ -117,17 +117,19 @@ double Engine::step(const std::vector<std::vector<float>>& w, const Batch& b, co
 		// GPU: one batched call per tier, so the whole minibatch shares each kernel launch
 		grad.resize(NT);
 		std::vector<double> loss(static_cast<size_t>(NT) * b.B, 0);
-		LossWork& lw = workers_[0]->loss;
 		const long N = b.lead + b.T;
 		for (int i = NT - 1; i >= 0; i--) { // widest tier first, as below
 			grad[i].assign(lo_[i].total, 0.f);
+			// the examples' losses run on the worker threads, each with its own loss state
 			batchTier(i, N, b.B).stepBatch(b.B, w[i].data(), b.audio.data(), b.knobs.data(), P,
-			                               [&](long e, const float* y, float* dy) {
-				                               std::fill(dy, dy + b.lead, 0.f);
-				                               const double l = lw.eval(cfg, y + b.lead, b.T, targets[e], me, b.B,
-				                                                        dy + b.lead);
-				                               loss[static_cast<size_t>(i) * b.B + e] = l;
-				                               return l;
+			                               [&](const float* y, float* dy) {
+				                               parallel(b.B, [&](Worker& wk, long e) {
+					                               const float* ye = y + e * N;
+					                               float* de = dy + e * N;
+					                               std::fill(de, de + b.lead, 0.f);
+					                               loss[static_cast<size_t>(i) * b.B + e] =
+					                                   wk.loss.eval(cfg, ye + b.lead, b.T, targets[e], me, b.B, de + b.lead);
+				                               });
 			                               },
 			                               grad[i].data());
 		}

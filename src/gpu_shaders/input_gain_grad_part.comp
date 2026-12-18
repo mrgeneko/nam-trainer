@@ -1,0 +1,39 @@
+#version 450
+// Input-gain gradient, tiled: one workgroup per chunk of CH consecutive samples of one example.
+//   part[chunk][j] = sum over the chunk's samples t of dx0[t][j] * in[t]
+// conv_bwd_wgrad_reduce.comp adds the chunks (with W = C) into the gradient of rech.
+layout(local_size_x = 256) in;
+const uint CH = 128; // samples per chunk (same as conv_bwd_wgrad_part.comp)
+
+layout(std430, binding = 0) readonly buffer Dx   { float dx[];   }; // [n][C] per example (stride as): dx0
+layout(std430, binding = 1) readonly buffer In   { float inp[];  }; // [n] per example: input audio
+layout(std430, binding = 2) writeonly buffer Part { float part[]; }; // [nChunks][C]
+
+layout(push_constant) uniform P {
+    uint n;
+    uint C;
+    uint as;
+    uint chunksPerEx;
+} p;
+
+shared float s[256];
+
+void main() {
+    const uint C = p.C, tid = gl_LocalInvocationID.x;
+    const uint ch = gl_WorkGroupID.x;
+    const uint base = (ch / p.chunksPerEx) * p.as;
+    const uint c0 = (ch % p.chunksPerEx) * CH;
+    const uint rows = min(CH, p.n - c0);
+    for (uint c = 0; c < C; c++) {
+        float acc = 0.0;
+        for (uint r = tid; r < rows; r += 256) acc += dx[base + (c0 + r) * C + c] * inp[base + c0 + r];
+        s[tid] = acc;
+        barrier();
+        for (uint k = 128; k > 0; k >>= 1) {
+            if (tid < k) s[tid] += s[tid + k];
+            barrier();
+        }
+        if (tid == 0) part[ch * C + c] = s[0];
+        barrier();
+    }
+}

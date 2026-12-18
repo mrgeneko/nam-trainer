@@ -42,7 +42,9 @@ struct Layout {
 
 // Given the model output y[0..T), returns the example's loss; if dy is non-null writes d(loss)/dy.
 using LossFn = std::function<double(const float* y, float* dy)>;
-using BatchLossFn = std::function<double(long e, const float* y, float* dy)>;
+// Batch loss: y and dy hold all B examples, [B][length()]. The callback fills dy for every example (and keeps the
+// losses itself), so the caller can spread the examples over its threads.
+using BatchLossFn = std::function<void(const float* y, float* dy)>;
 
 // Per-thread working state of one tier for a fixed segment length. Zero history before the segment.
 class Tier {
@@ -55,13 +57,22 @@ public:
 	virtual double step(const float* weights, const float* audio, const float* knobs, const LossFn& loss,
 	                    float* grad, float* y) = 0;
 	// Batched forward + backward over B examples of length(): example e has audio[e*length()] and knobs[e*P].
-	// loss(e, y, dy) gives example e's loss and its output gradient; grad accumulates over the batch. The default
-	// runs the examples one at a time; the GPU tier runs them together.
+	// loss(y, dy) is called once with every example's output; grad accumulates over the batch. The default runs the
+	// examples one at a time (forward, the batch loss, then each step replaying its dy); the GPU tier runs them
+	// together.
 	virtual void stepBatch(long B, const float* weights, const float* audio, const float* knobs, long P,
 	                       const BatchLossFn& loss, float* grad) {
+		const long N = static_cast<long>(length());
+		std::vector<float> y(static_cast<size_t>(B * N)), dy(y.size());
+		for (long e = 0; e < B; e++) forward(weights, audio + e * N, knobs + e * P, &y[e * N]);
+		loss(y.data(), dy.data());
 		for (long e = 0; e < B; e++)
-			step(weights, audio + e * static_cast<long>(length()), knobs + e * P,
-			     [&](const float* y, float* dy) { return loss(e, y, dy); }, grad, nullptr);
+			step(weights, audio + e * N, knobs + e * P,
+			     [&](const float*, float* d) {
+				     for (long t = 0; t < N; t++) d[t] = dy[e * N + t];
+				     return 0.0;
+			     },
+			     grad, nullptr);
 	}
 };
 
