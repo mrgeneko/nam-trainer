@@ -10,6 +10,7 @@
 // other, with one barrier after each group. Several tiers' lists can be recorded into one command buffer group by
 // group (stepTogether, forwardTogether), so they share the barriers and fill the GPU together.
 #include "gpu_tier.h"
+#include "profile.h"
 
 #include <algorithm>
 #include <array>
@@ -20,6 +21,7 @@
 #include <functional>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 
@@ -1101,12 +1103,15 @@ void stepTogether(const std::vector<StepJob>& jobs, long B, const float* audio, 
 double stepTogetherGpuLoss(const std::vector<StepJob>& jobs, long B, const float* audio, const float* knobs, long P,
                            long lead, long T, const float* target, const LossSpec& spec) {
 	std::vector<GpuTier*> ts;
+	std::optional<prof::Scope> ps(std::in_place, &prof::phaseNs[prof::BEGIN]);
 	for (const StepJob& j : jobs) {
 		ts.push_back(&gpuTierOf(j.tier));
 		ts.back()->begin(B, j.w, audio, knobs, P, true);
 		ts.back()->beginLoss(spec, target, lead, T);
 	}
+	ps.emplace(&prof::phaseNs[prof::RUN]);
 	runTogether(ts, &GpuTier::stepGroupsWithLoss);
+	ps.emplace(&prof::phaseNs[prof::FIN]);
 	double total = 0;
 	for (GpuTier* t : ts) total += t->lossResult();
 	bool finite = true;

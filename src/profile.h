@@ -15,8 +15,8 @@ constexpr int MAXL = 32; // at least the model's NL (23)
 enum Cat : int { FWD_CONV, FWD_FILM, FWD_MIX, BWD_CONV, BWD_FILM, BWD_MIX, NCAT };
 constexpr const char* CAT_NAME[NCAT] = {"fwd conv", "fwd film", "fwd mixin", "bwd conv", "bwd film", "bwd mixin"};
 
-enum Phase : int { STEP, ADAM, NPH };
-constexpr const char* PHASE_NAME[NPH] = {"engine step (fwd+loss+bwd)", "adam"};
+enum Phase : int { STEP, ADAM, TGT, BEGIN, RUN, FIN, NPH };
+constexpr const char* PHASE_NAME[NPH] = {"engine step (fwd+loss+bwd)", "adam", "  of it: target energy (host)", "  of it: upload (host)", "  of it: GPU run + wait", "  of it: readback (host)"};
 
 inline bool enabled() {
 	static const bool on = std::getenv("PNAM_PROFILE") != nullptr;

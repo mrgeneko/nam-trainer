@@ -4,6 +4,7 @@
 #include "trainer.h"
 
 #include <algorithm>
+#include <future>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -165,8 +166,20 @@ struct Run {
 		std::vector<std::vector<float>> grad;
 		double total = 0, window = 0;
 		long windowStart = 0;
+		// the next step's batch is cut from the dataset (page faults of a memory-mapped one too) on another thread while
+		// this step runs
+		auto prefetch = [&](long step) {
+			return std::async(std::launch::async, [&, step] {
+				Batch b = makeBatch(&plan[step * B], B);
+				b.meanEnergy = meanTargetEnergy(b, loss);
+				return b;
+			});
+		};
+		std::future<Batch> next;
+		if (steps > 0) next = prefetch(0);
 		for (long step = 0; step < steps; step++) {
-			const Batch batch = makeBatch(&plan[step * B], B);
+			const Batch batch = next.get();
+			if (step + 1 < steps) next = prefetch(step + 1);
 			double l;
 			if (opt.spectralNorm) {
 				for (int i = 0; i < nt; i++)
