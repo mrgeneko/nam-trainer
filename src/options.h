@@ -31,6 +31,7 @@ struct Options {
 	double clipNorm = 1.0;
 	bool cycleCheckpoints = true, mmap = true;
 	long threads = 0;
+	std::string gpuPrecision = "fp32"; // fp16: half-precision activations in the Vulkan training steps (--gpu-precision)
 	std::string device = "cpu"; // cpu, or vulkan (--device vulkan, needs a build with PNAM_GPU=ON)
 	std::vector<int> widths = {8}; // sorted, unique; default one width-8 tier
 	std::vector<std::string> tierLabels() const; // param_train's: lite, w<N>..., full

@@ -1,20 +1,32 @@
 #version 450
+#extension GL_GOOGLE_include_directive : require
 // Gradient of the skip accumulator from the head, per example (group y).
 layout(local_size_x = 64) in;
+#include "half.glsl"
 layout(std430, binding = 0) readonly buffer Dy    { float dy[];    }; // [T] per example: grad wrt yOut
 layout(std430, binding = 1) readonly buffer Hw    { float hw[];    }; // [HK][C]
-layout(std430, binding = 2) writeonly buffer Dsk  { float dskip[]; }; // [(T+HK-1)][C] per example
+layout(std430, binding = 2) writeonly buffer Dsk  { uint dskip[]; }; // [(T+HK-1)][C] per example
 layout(push_constant) uniform P { uint T; uint C; uint HK; float hbias; float headScale; uint as; } p;
-void main() {
-    uint idx = gl_GlobalInvocationID.x;
-    uint rows = p.T + p.HK - 1;
-    if (idx >= rows * p.C) return;
-    uint base = gl_WorkGroupID.y * p.as;
-    uint u = idx / p.C;
-    uint c = idx % p.C;
+float ds(uint f, uint baseF) {
+    const uint u = f / p.C, c = f % p.C;
     float acc = 0.0;
     for (uint k = 0; k < p.HK; k++) {
-        if (u >= k && u - k < p.T) acc += hw[k * p.C + c] * dy[base + u - k] * p.headScale;
+        if (u >= k && u - k < p.T) acc += hw[k * p.C + c] * dy[baseF + u - k] * p.headScale;
     }
-    dskip[base + idx] = acc;
+    return acc;
+}
+
+// one invocation per pair of elements
+void main() {
+    uint f = gl_GlobalInvocationID.x * 2u;
+    uint rows = p.T + p.HK - 1;
+    if (f >= rows * p.C) return;
+    uint baseF = gl_WorkGroupID.y * p.as;
+    uint base = baseF * (HALF != 0u ? 2u : 1u);
+    if (f + 1u < rows * p.C) {
+        vec2 v = vec2(ds(f, baseF), ds(f + 1u, baseF));
+        ST2(dskip, base + f, v);
+    } else {
+        dskip[base + f] = floatBitsToUint(ds(f, baseF));
+    }
 }

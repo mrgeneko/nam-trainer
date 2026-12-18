@@ -463,8 +463,17 @@ int train(Options options) {
 		if (run.frozen[i]) std::fprintf(stderr, "  Frozen tier: %s (not trained)\n", run.labels[i].c_str());
 	const long threads = opt.threads ? opt.threads : std::max(1u, std::thread::hardware_concurrency());
 	const bool gpu = opt.device == "vulkan";
-	run.engine = std::make_unique<Engine>(run.layouts, static_cast<int>(threads), gpu);
+	const bool half = opt.gpuPrecision == "fp16";
+	if (half && !gpu) throw std::runtime_error("--gpu-precision fp16 needs --device vulkan");
+	run.engine = std::make_unique<Engine>(run.layouts, static_cast<int>(threads), gpu, half);
 	std::fprintf(stderr, "Device: %s, %ld threads\n", gpu ? "vulkan" : "cpu", threads);
+	if (half) {
+		std::string odd;
+		for (const auto& lo : run.layouts)
+			if (lo.C % 2) odd += (odd.empty() ? "" : ",") + std::to_string(lo.C);
+		std::fprintf(stderr, "GPU precision: fp16 activations in the training steps (validation fp32)%s%s\n",
+		             odd.empty() ? "" : "; odd widths run fp32: ", odd.c_str());
+	}
 
 	run.adam.init(run.layouts);
 	run.adam.initialLr[0] = opt.lr;

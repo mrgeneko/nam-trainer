@@ -17,6 +17,13 @@ bool available();
 // Throws if the GPU is not available. Layout and length as for makeTier. capacity: most examples per batch.
 std::unique_ptr<Tier> makeGpuTier(const Layout& lo, size_t T, size_t capacity = 1);
 
+// Training steps (stepBatch, stepTogether) of tiers with an even channel count keep their activations and the
+// gradients flowing back in half precision when on (default off): about half the memory traffic, results within
+// about 1-2% of float32 in the gradient (see docs/vulkan-mlp-film-plan.md, round 8). Forward passes without a
+// backward (validation) stay float32. A step whose gradient overflows half precision is redone in float32.
+void setHalfTraining(bool on);
+bool halfTraining();
+
 // Several GPU tiers (from makeGpuTier) over the same B examples in one submission per pass, recorded so that the
 // tiers share each barrier: small tiers alone leave most of the GPU idle. Results as each tier's stepBatch and
 // forwardBatch.

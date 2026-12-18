@@ -1,4 +1,5 @@
 #version 450
+#extension GL_GOOGLE_include_directive : require
 // Backward of a layer's mixin and FiLM in one pass, for B examples: one workgroup per chunk of consecutive samples of
 // one example (group x = chunk over the batch; chunksPerEx chunks of ceil(n / chunksPerEx) samples per example).
 //   da[t][i] = ds[t][i] + sum_j l1t[j][i] * dx[t][j]          (mixin: dx is the next layer's input gradient;
@@ -14,87 +15,117 @@
 //   [4C, 5C) sum dh             the convolution bias gradient
 // chunk_reduce.comp adds the chunks: over the whole batch for the mixin bias, per example for the FiLM sums (they
 // multiply the example's own conditioning on the host).
-// Thread mapping: the first R*C threads (R = 256 / C rows at a time) each own one channel i = lid % C and walk rows
-// lid / C, lid / C + R, ... of the chunk, so that a pass reads and writes R*C consecutive floats (coalesced) and each
-// thread's sums stay in one channel. The R sums of each channel are then added in shared memory, as a tree.
-// CS (the channel count) is a specialization constant: the index math folds and the mixin loop unrolls.
+// Thread mapping: the first R*CP threads (CP = ceil(C / 2) channel pairs per row, R = 256 / CP rows at a time) each own
+// one channel pair q = lid % CP and walk rows lid / CP, lid / CP + R, ... of the chunk, so that a pass reads and writes
+// R*C consecutive elements (coalesced; pairs are what half storage packs) and each thread's sums stay in its two
+// channels. The R sums of each channel are then added in shared memory, as a tree. With HALF the stored dx, ds,
+// hpre and dh are half (half.glsl); the sums stay float32.
 layout(local_size_x = 256) in;
+// CS (the channel count) is a specialization constant: the index math folds and the mixin loop unrolls.
 layout(constant_id = 0) const uint CS = 8;
+#include "half.glsl"
 
-layout(std430, binding = 0) readonly buffer Dx   { float dx[];   }; // [n][C] per example (unused without mixin)
+layout(std430, binding = 0) readonly buffer Dx   { uint dx[];    }; // [n][C] per example (unused without mixin)
 layout(std430, binding = 1) readonly buffer L1t  { float l1t[];  }; // [C][C]: l1t[j][i] = the mixin weight from a_i to x_j
-layout(std430, binding = 2) readonly buffer Ds   { float ds[];   }; // [n][C] per example
-layout(std430, binding = 3) readonly buffer Bt   { float bt[];   }; // [C] per example: FiLM bias
-layout(std430, binding = 4) readonly buffer Hpre { float hpre[]; }; // [n][C]
-layout(std430, binding = 5) readonly buffer In   { float inp[];  }; // [n]
-layout(std430, binding = 6) readonly buffer Gm   { float gm[];   }; // [C] per example
-layout(std430, binding = 7) writeonly buffer Dh  { float dh[];   }; // [n][C] per example
+layout(std430, binding = 2) readonly buffer Ds   { uint ds[];    }; // [n][C] per example
+layout(std430, binding = 3) readonly buffer Bt   { float bt[];   }; // [C] per example: FiLM bias (float32)
+layout(std430, binding = 4) readonly buffer Hpre { uint hpre[];  }; // [n][C]
+layout(std430, binding = 5) readonly buffer In   { float inp[];  }; // [n] (float32)
+layout(std430, binding = 6) readonly buffer Gm   { float gm[];   }; // [C] per example (float32)
+layout(std430, binding = 7) writeonly buffer Dh  { uint dh[];    }; // [n][C] per example
 layout(std430, binding = 8) writeonly buffer Part { float part[]; }; // [nChunks][5C]
 
 layout(push_constant) uniform P {
     uint n;           // samples per example
     uint C;           // == CS
-    uint as;          // per-example stride of the activation arena (floats)
+    uint as;          // per-example stride of the activation arena (floats of the float32 layout)
     uint chunksPerEx;
     uint mixin;       // 1: da includes the mixin's gradient
 } p;
 
+const uint CP = (CS + 1u) / 2u;
 shared float sw[CS * CS];
-shared float red[5 * 256];
+shared float red[10 * 256]; // (kind, channel of the pair) x lid
 
 void main() {
     const uint C = CS, lid = gl_LocalInvocationID.x;
     const uint ch = gl_WorkGroupID.x;
-    const uint base = (ch / p.chunksPerEx) * p.as;
+    const uint baseF = (ch / p.chunksPerEx) * p.as;
+    const uint base = baseF * (HALF != 0u ? 2u : 1u);
     const uint CHn = (p.n + p.chunksPerEx - 1) / p.chunksPerEx;
     const uint c0 = (ch % p.chunksPerEx) * CHn;
     const uint rows = c0 < p.n ? min(CHn, p.n - c0) : 0u;
     const bool mixin = p.mixin != 0u;
-    const uint R = 256u / C;
-    const bool live = lid < R * C;
-    const uint i = lid % C;
+    const uint R = 256u / CP;
+    const bool live = lid < R * CP;
+    const uint q = lid % CP, i0 = 2u * q, i1 = i0 + 1u;
+    const bool two = i1 < C;
     if (mixin) {
-        for (uint q = lid; q < C * C; q += 256) sw[q] = l1t[q];
+        for (uint k = lid; k < C * C; k += 256) sw[k] = l1t[k];
         barrier();
     }
-    float s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0, s4 = 0.0;
+    float s[10];
+    for (uint k = 0; k < 10; k++) s[k] = 0.0;
     if (live) {
-        const float g = gm[base + i], bti = bt[base + i];
-        for (uint r = lid / C; r < rows; r += R) {
-            const uint t = c0 + r, row = base + t * C, idx = row + i;
-            float da = ds[idx];
+        const float g0 = gm[baseF + i0], b0 = bt[baseF + i0];
+        const float g1 = two ? gm[baseF + i1] : 0.0, b1 = two ? bt[baseF + i1] : 0.0;
+        for (uint r = lid / CP; r < rows; r += R) {
+            const uint t = c0 + r, row = base + t * C, idx = row + i0;
+            vec2 da = two ? LD2(ds, idx) : vec2(LD(ds, idx), 0.0);
             if (mixin) {
-                s0 += dx[idx];
-                for (uint j = 0; j < C; j++) da += sw[j * C + i] * dx[row + j];
+                const vec2 dxv = two ? LD2(dx, idx) : vec2(LD(dx, idx), 0.0);
+                s[0] += dxv.x;
+                s[1] += dxv.y;
+                if (HALF != 0u) { // (C is even)
+                    for (uint j = 0; j < C; j += 2u) {
+                        const vec2 dj = unpackHalf2x16(dx[(row + j) >> 1u]);
+                        da.x += sw[j * C + i0] * dj.x + sw[(j + 1u) * C + i0] * dj.y;
+                        da.y += sw[j * C + i1] * dj.x + sw[(j + 1u) * C + i1] * dj.y;
+                    }
+                } else {
+                    for (uint j = 0; j < C; j++) {
+                        const float dj = uintBitsToFloat(dx[row + j]);
+                        da.x += sw[j * C + i0] * dj;
+                        if (two) da.y += sw[j * C + i1] * dj;
+                    }
+                }
             }
-            const float hp = hpre[idx];
-            precise float z = hp * g + bti;
-            const float v = da * (z < 0.0 ? 0.01 : 1.0);
-            const float d = v * g;
-            dh[idx] = d;
-            s1 += v * hp;
-            s2 += v;
-            s3 += d * inp[base + t];
-            s4 += d;
+            const vec2 hp = two ? LD2(hpre, idx) : vec2(LD(hpre, idx), 0.0);
+            precise float z0 = hp.x * g0 + b0;
+            precise float z1 = hp.y * g1 + b1;
+            const vec2 v = vec2(da.x * (z0 < 0.0 ? 0.01 : 1.0), da.y * (z1 < 0.0 ? 0.01 : 1.0));
+            const vec2 d = vec2(v.x * g0, v.y * g1);
+            const float xin = inp[baseF + t];
+            if (two) ST2(dh, idx, d) else dh[idx] = floatBitsToUint(d.x);
+            s[2] += v.x * hp.x;
+            s[3] += v.y * hp.y;
+            s[4] += v.x;
+            s[5] += v.y;
+            s[6] += d.x * xin;
+            s[7] += d.y * xin;
+            s[8] += d.x;
+            s[9] += d.y;
         }
     }
-    red[lid] = s0;
-    red[256 + lid] = s1;
-    red[512 + lid] = s2;
-    red[768 + lid] = s3;
-    red[1024 + lid] = s4;
+    // kinds as in the header, [kind * 2 + (channel of the pair)] x lid
+    for (uint k = 0; k < 10; k++) red[k * 256u + lid] = s[k];
     barrier();
-    // tree over the rows k of each channel (thread lid = channel + k*C): fold rows [P, R) onto [0, R - P), with P the
+    // tree over the rows k of each pair (thread lid = pair + k*CP): fold rows [P, R) onto [0, R - P), with P the
     // largest power of two <= R, then halve
     uint P = 1u;
     while (P * 2u <= R) P *= 2u;
-    if (lid < (R - P) * C)
-        for (uint kind = 0; kind < 5u; kind++) red[kind * 256u + lid] += red[kind * 256u + lid + P * C];
+    if (lid < (R - P) * CP)
+        for (uint k = 0; k < 10u; k++) red[k * 256u + lid] += red[k * 256u + lid + P * CP];
     barrier();
     for (uint h = P / 2u; h > 0u; h /= 2u) {
-        if (lid < h * C)
-            for (uint kind = 0; kind < 5u; kind++) red[kind * 256u + lid] += red[kind * 256u + lid + h * C];
+        if (lid < h * CP)
+            for (uint k = 0; k < 10u; k++) red[k * 256u + lid] += red[k * 256u + lid + h * CP];
         barrier();
     }
-    if (lid < 5u * C) part[ch * 5u * C + lid] = red[(lid / C) * 256u + lid % C];
+    if (lid < CP) {
+        for (uint kind = 0; kind < 5u; kind++) {
+            part[ch * 5u * C + kind * C + i0] = red[(kind * 2u) * 256u + lid];
+            if (two) part[ch * 5u * C + kind * C + i1] = red[(kind * 2u + 1u) * 256u + lid];
+        }
+    }
 }

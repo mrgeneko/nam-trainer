@@ -1,29 +1,31 @@
 #version 450
+#extension GL_GOOGLE_include_directive : require
 // Fused layer forward for B examples (group y = example): the dilated causal convolution, then the FiLM epilogue on
 // the same element:
 //   hpre = conv + mix*in;  a = leaky(hpre*gm + bt)
-// (skip_sum.comp adds the layers' a into the skip accumulator a few layers at a time: one write of sk per few layers
-// instead of a read and a write per layer)
-// and, when mixin != 0, the mixin (as the per-element conv_res_fwd.comp did): xn = x + conv1x1(a) + l1b, where x at
-// sample t is the last tap's row (storage row t + pad), just loaded. Saves the mixin's dispatch and its reads of a and x.
+// and, when mixin != 0, the mixin: xn = x + conv1x1(a) + l1b, where x at sample t is the last tap's row (storage row
+// t + pad), just loaded.
 // One invocation per sample computes all CS channels. CS (the channel count) is a specialization constant, so the
 // loops unroll and every weight index is uniform across the workgroup (scalar loads); each input row is loaded once
-// per tap instead of once per output channel. The sums run in the same order as the per-element version.
+// per tap. Sums run in the same order as a per-element version. With HALF the stored x, hpre, a and xn are half
+// (half.glsl); hpre is rounded before the FiLM so that the backward pass recomputes the same activation from it.
+// (skip_sum.comp adds the layers' a into the skip accumulator a few layers at a time.)
 layout(local_size_x = 64) in;
 layout(constant_id = 0) const uint CS = 8;
+#include "half.glsl"
 
-layout(std430, binding = 0) readonly buffer X    { float x[];    }; // [n + pad][C] per example (history)
+layout(std430, binding = 0) readonly buffer X    { uint x[];     }; // [n + pad][C] per example (history)
 layout(std430, binding = 1) readonly buffer W    { float w[];    }; // [K][C][C]  (k, j, i)
 layout(std430, binding = 2) readonly buffer Bias { float bias[]; }; // [C]
-layout(std430, binding = 3) writeonly buffer Hpre { float hpre[]; }; // [n][C] per example: h
-layout(std430, binding = 4) readonly buffer In   { float inp[];  }; // [n] per example: layer input audio
-layout(std430, binding = 5) readonly buffer Gm   { float gm[];   }; // [C] per example
-layout(std430, binding = 6) readonly buffer Bt   { float bt[];   }; // [C] per example
+layout(std430, binding = 3) writeonly buffer Hpre { uint hpre[]; }; // [n][C] per example: h
+layout(std430, binding = 4) readonly buffer In   { float inp[];  }; // [n] per example: layer input audio (float32)
+layout(std430, binding = 5) readonly buffer Gm   { float gm[];   }; // [C] per example (float32)
+layout(std430, binding = 6) readonly buffer Bt   { float bt[];   }; // [C] per example (float32)
 layout(std430, binding = 7) readonly buffer Mix  { float mix[];  }; // [C] shared
-layout(std430, binding = 8) writeonly buffer A   { float a[];    }; // [n][C] per example
-layout(std430, binding = 9) readonly buffer L1W { float l1w[];  }; // [C][C] (j, i): mixin weights
+layout(std430, binding = 8) writeonly buffer A   { uint a[];     }; // [n][C] per example
+layout(std430, binding = 9) readonly buffer L1W { float l1w[];   }; // [C][C] (j, i): mixin weights
 layout(std430, binding = 10) readonly buffer L1B { float l1b[];  }; // [C]: mixin bias
-layout(std430, binding = 11) writeonly buffer Xn { float xn[];   }; // [n][C] per example: the next layer's input
+layout(std430, binding = 11) writeonly buffer Xn { uint xn[];    }; // [n][C] per example: the next layer's input
 
 layout(push_constant) uniform P {
     uint n;
@@ -37,34 +39,46 @@ layout(push_constant) uniform P {
 void main() {
     uint t = gl_GlobalInvocationID.x;
     if (t >= p.n) return;
-    uint base = gl_WorkGroupID.y * p.as;
+    uint baseF = gl_WorkGroupID.y * p.as;
+    uint base = baseF * (HALF != 0u ? 2u : 1u);
     float acc[CS];
     for (uint i = 0; i < CS; i++) acc[i] = bias[i];
     for (uint k = 0; k < p.K; k++) {
         uint xrow = base + (t + k * p.dil) * CS;
         uint wb = k * CS * CS;
-        for (uint j = 0; j < CS; j++) {
-            float xv = x[xrow + j];
-            for (uint i = 0; i < CS; i++) acc[i] += w[wb + j * CS + i] * xv;
+        if (HALF != 0u) { // (CS is even) a pair of channels per load
+            for (uint j = 0; j < CS; j += 2u) {
+                const vec2 xv = unpackHalf2x16(x[(xrow + j) >> 1u]);
+                for (uint i = 0; i < CS; i++) acc[i] += w[wb + j * CS + i] * xv.x;
+                for (uint i = 0; i < CS; i++) acc[i] += w[wb + (j + 1u) * CS + i] * xv.y;
+            }
+        } else {
+            for (uint j = 0; j < CS; j++) {
+                const float xv = uintBitsToFloat(x[xrow + j]);
+                for (uint i = 0; i < CS; i++) acc[i] += w[wb + j * CS + i] * xv;
+            }
         }
     }
-    float iv = inp[base + t];
+    float iv = inp[baseF + t];
     uint o = base + t * CS;
-    float av[CS];
+    float hv[CS], av[CS];
     for (uint i = 0; i < CS; i++) {
         float h = acc[i] + mix[i] * iv;
-        hpre[o + i] = h;
-        precise float v = h * gm[base + i] + bt[base + i]; // as mixin_film_bwd.comp recomputes it
-        v = v < 0.0 ? 0.01 * v : v;
-        a[o + i] = v;
-        av[i] = v;
+        hv[i] = h;
+        h = rnd(h);
+        precise float v = h * gm[baseF + i] + bt[baseF + i]; // as mixin_film_bwd.comp recomputes it
+        av[i] = v < 0.0 ? 0.01 * v : v;
     }
+    STROW(hpre, o, hv, CS);
+    STROW(a, o, av, CS);
     if (p.mixin != 0) {
         uint xrow = base + (t + (p.K - 1) * p.dil) * CS;
         float r[CS];
-        for (uint i = 0; i < CS; i++) r[i] = x[xrow + i] + l1b[i];
-        for (uint j = 0; j < CS; j++)
-            for (uint i = 0; i < CS; i++) r[i] += l1w[j * CS + i] * av[j];
-        for (uint i = 0; i < CS; i++) xn[o + i] = r[i];
+        for (uint i = 0; i < CS; i++) r[i] = LD(x, xrow + i) + l1b[i];
+        for (uint j = 0; j < CS; j++) {
+            const float aj = rnd(av[j]); // the next layer's mixin sees the stored activation
+            for (uint i = 0; i < CS; i++) r[i] += l1w[j * CS + i] * aj;
+        }
+        STROW(xn, o, r, CS);
     }
 }

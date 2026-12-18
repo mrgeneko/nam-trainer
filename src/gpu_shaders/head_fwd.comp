@@ -1,7 +1,9 @@
 #version 450
+#extension GL_GOOGLE_include_directive : require
 // Skip head, per example (group y): yRaw[t] = hbias + sum_k sum_c hw[k][c] * skip[t+k][c]; yOut = yRaw * headScale.
 layout(local_size_x = 64) in;
-layout(std430, binding = 0) readonly buffer Skip { float skip[]; };  // [(T+HK-1)][C] per example
+#include "half.glsl"
+layout(std430, binding = 0) readonly buffer Skip { uint skip[]; };  // [(T+HK-1)][C] per example
 layout(std430, binding = 1) readonly buffer Hw   { float hw[];   };  // [HK][C]
 layout(std430, binding = 2) writeonly buffer YRaw { float yRaw[]; }; // [T] per example
 layout(std430, binding = 3) writeonly buffer YOut { float yOut[]; }; // [T] per example
@@ -9,11 +11,12 @@ layout(push_constant) uniform P { uint T; uint C; uint HK; float hbias; float he
 void main() {
     uint t = gl_GlobalInvocationID.x;
     if (t >= p.T) return;
-    uint base = gl_WorkGroupID.y * p.as;
+    uint baseF = gl_WorkGroupID.y * p.as;
+    uint base = baseF * (HALF != 0u ? 2u : 1u);
     float acc = p.hbias;
     for (uint k = 0; k < p.HK; k++)
         for (uint c = 0; c < p.C; c++)
-            acc += hw[k * p.C + c] * skip[base + (t + k) * p.C + c];
-    yRaw[base + t] = acc;
-    yOut[base + t] = acc * p.headScale;
+            acc += hw[k * p.C + c] * LD(skip, base + (t + k) * p.C + c);
+    yRaw[baseF + t] = acc;
+    yOut[baseF + t] = acc * p.headScale;
 }
