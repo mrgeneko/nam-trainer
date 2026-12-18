@@ -108,7 +108,7 @@ const WidthPipes& widthPipes(uint32_t C, bool half) {
 		w.convFilm = mk("conv_film_fwd.spv", 12);
 		w.convBwdDx = mk("conv_bwd_dx.spv", 4);
 		w.wgradTile = mk("conv_bwd_wgrad_tile.spv", 3);
-		w.mixinFilmBwd = mk("mixin_film_bwd.spv", 9);
+		w.mixinFilmBwd = mk("mixin_film_bwd.spv", 10);
 		w.skipSum = mk("skip_sum.spv", 2);
 		w.gainGradPart = mk("input_gain_grad_part.spv", 3);
 		w.headFwd = mk("head_fwd.spv", 4);
@@ -905,9 +905,10 @@ private:
 				const View dsRows = view(aa_, esub(dskip_, (HK - 1) * c, T * c));
 				b.dispatchAsync(wp_->mixinFilmBwd,
 				                {bind(aa_, dxs_), bind(pa_, L.l1t), dsRows.bind, bind(aa_, L.bt), bind(aa_, L.hpre),
-				                 bind(aa_, inp_), bind(aa_, L.gm), bind(aa_, dh_), {wsB_.buf.b, 0}},
+				                 bind(aa_, inp_), bind(aa_, L.gm), bind(aa_, dh_), {wsB_.buf.b, 0}, {wsM_.buf.b, 0}},
 				                {T, c, as, wcpe, mixin ? 1u : 0u, dsRows.shift}, nWChunks(n), 1);
-				if (mixin) wgradPart(b, bind(aa_, dxs_), bind(aa_, L.a), 0, wsM_, 0, 1, n);
+				// (c <= 8: the pass above also wrote the mixin weight gradient's chunk sums into wsM_)
+				if (mixin && c > 8) wgradPart(b, bind(aa_, dxs_), bind(aa_, L.a), 0, wsM_, 0, 1, n);
 			});
 			g.push_back([=, this](Batch& b) { // B
 				const LayerRefs& L = L_[i];
