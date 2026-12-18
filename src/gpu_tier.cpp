@@ -113,7 +113,7 @@ const WidthPipes& widthPipes(uint32_t C, bool half) {
 		w.convBwdDx = mk("conv_bwd_dx.spv", 4);
 		w.wgradTile = mk("conv_bwd_wgrad_tile.spv", 3);
 		w.mixinFilmBwd = mk("mixin_film_bwd.spv", 10);
-		w.skipSum = mk("skip_sum.spv", 2);
+		w.skipSum = mk("skip_sum.spv", 3);
 		w.gainGradPart = mk("input_gain_grad_part.spv", 3);
 		w.headFwd = mk("head_fwd.spv", 4);
 		w.headDskip = mk("head_bwd_dskip.spv", 3);
@@ -492,7 +492,7 @@ private:
 			L.bt = alloc(aa_, c);
 			L.x = alloc(aa_, (padMax_ + T) * c);
 			L.hpre = alloc(aa_, T * c);
-			L.a = alloc(aa_, T * c);
+			L.a = alloc(aa_, c <= 8 ? 1 : T * c); // (up to width 8 a is not stored: skip_sum.comp recomputes it from hpre)
 		}
 		hw_ = alloc(pa_, HK * c);
 		ghw_ = alloc(pa_, HK * c);
@@ -547,6 +547,7 @@ private:
 		if (pa_.top != paBytes || aa_.top != aaOne) throw std::logic_error("gpu tier: arena plan mismatch");
 		for (int i = 1; i < NL; i++) // skip_sum.comp and ctl_scatter.comp step through the layers at one stride
 			if (L_[i].a.off - L_[i - 1].a.off != L_[1].a.off - L_[0].a.off ||
+			    L_[i].hpre.off - L_[i - 1].hpre.off != L_[1].a.off - L_[0].a.off ||
 			    L_[i].gm.off - L_[i - 1].gm.off != L_[1].gm.off - L_[0].gm.off ||
 			    L_[i].bt.off - L_[i - 1].bt.off != L_[1].gm.off - L_[0].gm.off)
 				throw std::logic_error("gpu tier: the layers' arrays are not at a fixed stride");
@@ -847,8 +848,11 @@ private:
 		auto skipSum = [=, this](Batch& b, int l0, int l1) {
 			const uint32_t ls = static_cast<uint32_t>((L_[1].a.off - L_[0].a.off) / sizeof(float));
 			const View sv = view(aa_, esub(sk_, (HK - 1) * c, T * c));
-			b.dispatchAsync(wp_->skipSum, {bind(aa_, L_[l0].a), sv.bind},
-			                {T * c, as, ls, static_cast<uint32_t>(l1 - l0), l0 > 0 ? 1u : 0u, sv.shift}, ((T * c + 1) / 2 + 255) / 256, n);
+			const uint32_t lsg = static_cast<uint32_t>((L_[1].gm.off - L_[0].gm.off) / sizeof(float));
+			b.dispatchAsync(wp_->skipSum, {bind(aa_, c <= 8 ? L_[l0].hpre : L_[l0].a), sv.bind, {aa_.buf.b, 0}},
+			                {T * c, as, ls, static_cast<uint32_t>(l1 - l0), l0 > 0 ? 1u : 0u, sv.shift,
+			                 static_cast<uint32_t>(L_[l0].gm.off / sizeof(float)), static_cast<uint32_t>(L_[l0].bt.off / sizeof(float)), lsg},
+			                ((T * c + 1) / 2 + 255) / 256, n);
 		};
 		for (int i = 0; i < NL; i++) {
 			// conv + FiLM + mixin in one kernel: h = conv + mix*in, a = leaky(h*gm + bt), sk += a, and (not in the last
