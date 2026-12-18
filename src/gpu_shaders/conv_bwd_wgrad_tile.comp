@@ -5,7 +5,7 @@
 // The NCw combos of a workgroup each have G = 256/NCw threads, which split the chunk's samples between them; each
 // thread keeps its combo's KB*IB sums in registers, reading d and x straight from memory (neighbouring lanes read
 // neighbouring channels of the same or the next sample). The G partial sums are added in shared memory at the end.
-// conv_bwd_wgrad_reduce.comp then adds the chunks. Any C; K up to KBM * (number of tap blocks).
+// chunk_reduce.comp then adds the chunks. Any C; K up to KBM * (number of tap blocks).
 layout(local_size_x = 256) in;
 const uint IB = 8;  // output channels per thread
 const uint KBM = 6; // taps per thread, at most

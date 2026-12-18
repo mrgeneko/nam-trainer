@@ -99,6 +99,27 @@ void Engine::gpuForward(int i, const float* w, long B, long N, const float* audi
 	}
 }
 
+void Engine::gpuForwardAll(const std::vector<std::vector<float>>& w, long B, long N, const float* audio,
+                           const float* knobs, std::vector<std::vector<float>>& ys) {
+#ifdef PNAM_WITH_GPU
+	const int NT = static_cast<int>(lo_.size());
+	const long P = lo_[0].P;
+	long chunk = 0;
+	for (int i = 0; i < NT; i++)
+		if (const auto it = batchTiers_.find({i, N}); it != batchTiers_.end() && it->second.tier)
+			chunk = chunk ? std::min(chunk, it->second.cap) : it->second.cap;
+	if (!chunk) chunk = GPU_FORWARD_CHUNK;
+	for (long s = 0; s < B; s += chunk) {
+		const long m = std::min(chunk, B - s);
+		std::vector<gpu::ForwardJob> jobs;
+		for (int i = 0; i < NT; i++) jobs.push_back({&batchTier(i, N, m), w[i].data(), ys[i].data() + s * N});
+		gpu::forwardTogether(jobs, m, audio + s * N, knobs + s * P, P);
+	}
+#else
+	(void)w, (void)B, (void)N, (void)audio, (void)knobs, (void)ys;
+#endif
+}
+
 Tier& Engine::tier(Worker& wk, int i, long T) {
 	auto& slot = wk.tiers[{i, T}];
 	if (!slot) slot = makeEngineTier(gpu_, lo_[i], static_cast<size_t>(T));
@@ -123,30 +144,35 @@ double Engine::step(const std::vector<std::vector<float>>& w, const Batch& b, co
 	const auto targets = prepare(b, cfg);
 	const double me = meanEnergy(targets);
 	const int NT = static_cast<int>(lo_.size()), P = lo_[0].P;
+#ifdef PNAM_WITH_GPU
 	if (gpu_ && std::none_of(frozen.begin(), frozen.end(), [](char f) { return f != 0; })) {
-		// GPU: one batched call per tier, so the whole minibatch shares each kernel launch
+		// GPU: every tier over the whole minibatch in one submission per pass, sharing each kernel launch and barrier
 		grad.resize(NT);
 		std::vector<double> loss(static_cast<size_t>(NT) * b.B, 0);
 		const long N = b.lead + b.T;
+		std::vector<gpu::StepJob> jobs;
 		for (int i = NT - 1; i >= 0; i--) { // widest tier first, as below
 			grad[i].assign(lo_[i].total, 0.f);
-			// the examples' losses run on the worker threads, each with its own loss state
-			batchTier(i, N, b.B).stepBatch(b.B, w[i].data(), b.audio.data(), b.knobs.data(), P,
-			                               [&](const float* y, float* dy) {
-				                               parallel(b.B, [&](Worker& wk, long e) {
-					                               const float* ye = y + e * N;
-					                               float* de = dy + e * N;
-					                               std::fill(de, de + b.lead, 0.f);
-					                               loss[static_cast<size_t>(i) * b.B + e] =
-					                                   wk.loss.eval(cfg, ye + b.lead, b.T, targets[e], me, b.B, de + b.lead);
-				                               });
-			                               },
-			                               grad[i].data());
+			jobs.push_back({&batchTier(i, N, b.B), w[i].data(), grad[i].data()});
 		}
+		gpu::stepTogether(jobs, b.B, b.audio.data(), b.knobs.data(), P,
+		                  [&](const std::vector<const float*>& y, const std::vector<float*>& dy) {
+			                  // the examples' losses run on the worker threads, each with its own loss state
+			                  parallel(static_cast<long>(NT) * b.B, [&](Worker& wk, long task) {
+				                  const long k = task / b.B, e = task % b.B;
+				                  const int i = NT - 1 - static_cast<int>(k);
+				                  const float* ye = y[k] + e * N;
+				                  float* de = dy[k] + e * N;
+				                  std::fill(de, de + b.lead, 0.f);
+				                  loss[static_cast<size_t>(i) * b.B + e] =
+				                      wk.loss.eval(cfg, ye + b.lead, b.T, targets[e], me, b.B, de + b.lead);
+			                  });
+		                  });
 		double total = 0;
 		for (double l : loss) total += l;
 		return total;
 	}
+#endif
 	std::vector<std::vector<float>> g(static_cast<size_t>(NT) * b.B);
 	std::vector<double> loss(static_cast<size_t>(NT) * b.B, 0);
 	parallel(static_cast<long>(NT) * b.B, [&](Worker& wk, long task) {
@@ -192,9 +218,9 @@ EvalResult Engine::evaluate(const std::vector<std::vector<float>>& w, const Batc
 	const long N = b.lead + b.T;
 	// GPU: every tier's outputs first, batched; the CPU runs each example's forward in its task below
 	std::vector<std::vector<float>> ys(gpu_ ? NT : 0);
-	for (int i = 0; i < static_cast<int>(ys.size()); i++) {
-		ys[i].resize(static_cast<size_t>(b.B) * N);
-		gpuForward(i, w[i].data(), b.B, N, b.audio.data(), b.knobs.data(), ys[i].data());
+	if (gpu_) {
+		for (auto& y : ys) y.resize(static_cast<size_t>(b.B) * N);
+		gpuForwardAll(w, b.B, N, b.audio.data(), b.knobs.data(), ys);
 	}
 	parallel(static_cast<long>(NT) * b.B, [&](Worker& wk, long task) {
 		const int i = static_cast<int>(task / b.B);

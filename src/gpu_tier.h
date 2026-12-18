@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: MIT
 // Vulkan implementation of pnam::Tier: the whole forward and backward pass of a batch of examples on the GPU, with
 // the same results as the CPU tier (tier_interleaved.inc). The loss is still the CPU callback. Control path (knob
-// encoder and FiLM Linears with their bounds), input and gradient mapping run on the host, as they are tiny.
+// encoder and FiLM Linears), input and gradient mapping run on the host, as they are tiny.
 #pragma once
+#include <functional>
 #include <memory>
+#include <vector>
 
 #include "model.h"
 
@@ -14,5 +16,24 @@ bool available();
 
 // Throws if the GPU is not available. Layout and length as for makeTier. capacity: most examples per batch.
 std::unique_ptr<Tier> makeGpuTier(const Layout& lo, size_t T, size_t capacity = 1);
+
+// Several GPU tiers (from makeGpuTier) over the same B examples in one submission per pass, recorded so that the
+// tiers share each barrier: small tiers alone leave most of the GPU idle. Results as each tier's stepBatch and
+// forwardBatch.
+struct StepJob {
+	Tier* tier;
+	const float* w;
+	float* grad; // accumulates, as in stepBatch
+};
+// called once with every job's outputs y[k] (B examples) to fill dy[k]
+using MultiLossFn = std::function<void(const std::vector<const float*>& y, const std::vector<float*>& dy)>;
+void stepTogether(const std::vector<StepJob>& jobs, long B, const float* audio, const float* knobs, long P,
+                  const MultiLossFn& loss);
+struct ForwardJob {
+	Tier* tier;
+	const float* w;
+	float* y; // B examples
+};
+void forwardTogether(const std::vector<ForwardJob>& jobs, long B, const float* audio, const float* knobs, long P);
 
 } // namespace pnam::gpu

@@ -1,9 +1,15 @@
 #version 450
-// Input-gain gradient, tiled: one workgroup per chunk of CH consecutive samples of one example.
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+// Input-gain gradient, tiled: one workgroup per chunk of CH consecutive samples of one example, one invocation per
+// sample.
 //   part[chunk][j] = sum over the chunk's samples t of dx0[t][j] * in[t]
-// conv_bwd_wgrad_reduce.comp adds the chunks (with W = C) into the gradient of rech.
-layout(local_size_x = 256) in;
-const uint CH = 128; // samples per chunk (WG_CHUNK in gpu_tier.cpp)
+// chunk_reduce.comp adds the chunks into the gradient of rech. Subgroup sums, then across subgroups in shared memory;
+// needs a subgroup size of at least 8 (checked on the host).
+layout(local_size_x = 128) in;
+const uint CH = 128;  // samples per chunk (WG_CHUNK in gpu_tier.cpp)
+const uint CMAX = 32; // MAX_CHANNELS
+const uint SMAX = 16; // most subgroups per workgroup (128 / 8)
 
 layout(std430, binding = 0) readonly buffer Dx   { float dx[];   }; // [n][C] per example (stride as): dx0
 layout(std430, binding = 1) readonly buffer In   { float inp[];  }; // [n] per example: input audio
@@ -16,24 +22,23 @@ layout(push_constant) uniform P {
     uint chunksPerEx;
 } p;
 
-shared float s[256];
+shared float red[SMAX * CMAX];
 
 void main() {
-    const uint C = p.C, tid = gl_LocalInvocationID.x;
+    const uint C = p.C, r = gl_LocalInvocationID.x;
     const uint ch = gl_WorkGroupID.x;
     const uint base = (ch / p.chunksPerEx) * p.as;
-    const uint c0 = (ch % p.chunksPerEx) * CH;
-    const uint rows = min(CH, p.n - c0);
-    for (uint c = 0; c < C; c++) {
-        float acc = 0.0;
-        for (uint r = tid; r < rows; r += 256) acc += dx[base + (c0 + r) * C + c] * inp[base + c0 + r];
-        s[tid] = acc;
-        barrier();
-        for (uint k = 128; k > 0; k >>= 1) {
-            if (tid < k) s[tid] += s[tid + k];
-            barrier();
-        }
-        if (tid == 0) part[ch * C + c] = s[0];
-        barrier();
+    const uint t = (ch % p.chunksPerEx) * CH + r;
+    const bool live = t < p.n;
+    const float xin = live ? inp[base + t] : 0.0;
+    for (uint j = 0; j < C; j++) {
+        const float s = subgroupAdd(live ? dx[base + t * C + j] * xin : 0.0);
+        if (gl_SubgroupInvocationID == 0u) red[gl_SubgroupID * CMAX + j] = s;
+    }
+    barrier();
+    if (r < C) {
+        float s = 0.0;
+        for (uint g = 0; g < gl_NumSubgroups; g++) s += red[g * CMAX + r];
+        part[ch * C + r] = s;
     }
 }
