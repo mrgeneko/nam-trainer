@@ -12,7 +12,13 @@
 // (skip_sum.comp adds the layers' a into the skip accumulator a few layers at a time; for widths <= 8 a is not stored
 // at all: it computes a from hpre.)
 layout(local_size_x = 64) in;
+// (The build also compiles a copy per common width with CS_FIXED: a constant the compiler can unroll on drivers that
+// do not unroll over specialization constants, as KosmicKrisp does not: 20% faster there.)
+#ifdef CS_FIXED
+const uint CS = CS_FIXED;
+#else
 layout(constant_id = 0) const uint CS = 8;
+#endif
 #include "half.glsl"
 
 layout(std430, binding = 0) readonly buffer X    { uint x[];     }; // [n + pad][C] per example (history)

@@ -13,6 +13,7 @@
 #include "profile.h"
 
 #include <algorithm>
+#include <fstream>
 #include <array>
 #include <atomic>
 #include <cmath>
@@ -109,7 +110,11 @@ const WidthPipes& widthPipes(uint32_t C, bool half) {
 		auto mk = [&](const char* spv, uint32_t nbind) {
 			return vku::makePipe(sh.ctx, shaderPath(spv).c_str(), nbind, PUSH_BYTES, spec, 2);
 		};
-		w.convFilm = mk("conv_film_fwd.spv", 12);
+		{ // a copy compiled for this width, when there is one (see conv_film_fwd.comp), else the specialized one
+			const std::string fixedName = "conv_film_fwd_c" + std::to_string(C) + ".spv";
+			const bool fixedExists = std::ifstream(shaderPath(fixedName.c_str())).good();
+			w.convFilm = mk(fixedExists ? fixedName.c_str() : "conv_film_fwd.spv", 12);
+		}
 		w.convBwdDx = mk("conv_bwd_dx.spv", 4);
 		w.wgradTile = mk("conv_bwd_wgrad_tile.spv", 3);
 		w.mixinFilmBwd = mk("mixin_film_bwd.spv", 10);
