@@ -1,0 +1,34 @@
+#version 450
+// Knob encoder forward (tier_interleaved.inc encode): one workgroup, since P and H are tiny.
+//   hidden[r] = enc1b[r] + sum_p enc1[r*P+p] * knobs[p]
+//   cond[P+r] = tanh(enc2b[r] + sum_k enc2[r*H+k] * silu(hidden[k]))      cond[p] = knobs[p]
+// hidden is saved for the backward pass, as the CPU keeps it.
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer Knobs { float knobs[]; }; // [P]
+layout(std430, binding = 1) readonly buffer E1    { float enc1[];  }; // [H][P]
+layout(std430, binding = 2) readonly buffer E1b   { float enc1b[]; }; // [H]
+layout(std430, binding = 3) readonly buffer E2    { float enc2[];  }; // [H][H]
+layout(std430, binding = 4) readonly buffer E2b   { float enc2b[]; }; // [H]
+layout(std430, binding = 5) writeonly buffer Hid  { float hidden[]; }; // [H]
+layout(std430, binding = 6) writeonly buffer Cond { float cond[];   }; // [P+H]
+layout(push_constant) uniform P_ { uint P; uint H; } p;
+shared float hid[64];
+shared float sact[64];
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    for (uint i = tid; i < p.P; i += 64) cond[i] = knobs[i];
+    for (uint r = tid; r < p.H; r += 64) {
+        float v = enc1b[r];
+        for (uint q = 0; q < p.P; q++) v += enc1[r * p.P + q] * knobs[q];
+        hid[r] = v;
+        hidden[r] = v;
+    }
+    barrier();
+    for (uint r = tid; r < p.H; r += 64) sact[r] = hid[r] / (1.0 + exp(-hid[r]));
+    barrier();
+    for (uint r = tid; r < p.H; r += 64) {
+        float v = enc2b[r];
+        for (uint k = 0; k < p.H; k++) v += enc2[r * p.H + k] * sact[k];
+        cond[p.P + r] = tanh(v);
+    }
+}

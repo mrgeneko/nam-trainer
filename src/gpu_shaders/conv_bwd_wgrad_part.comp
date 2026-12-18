@@ -1,0 +1,80 @@
+#version 450
+// Weight-gradient partial sums, tiled. One workgroup per chunk of CH consecutive samples of one example:
+//   part[chunk][(k*C+j)*C+i] = sum over the chunk's samples t of d[t][i] * x[t + k*dil][j]
+// The chunk's rows of d and of each tap's x are staged in shared memory once per tap, and every (j,i) pair is
+// accumulated from there. conv_bwd_wgrad_reduce.comp adds the chunks. Needs C <= CMAX.
+layout(local_size_x = 256) in;
+const uint CH = 128; // samples per chunk
+#ifndef CMAX
+#define CMAX 32
+#endif
+const uint CM = CMAX; // channel capacity of the tiles: built for 8, 16 and 32 (smaller tiles fit more workgroups)
+
+layout(std430, binding = 0) readonly buffer D    { float d[];    }; // [n][C] per example (stride as)
+layout(std430, binding = 1) readonly buffer X    { float x[];    }; // [n + pad][C] per example
+layout(std430, binding = 2) writeonly buffer Part { float part[]; }; // [nChunks][K*C*C]
+
+layout(push_constant) uniform P {
+    uint n;            // samples per example
+    uint dil;
+    uint K;
+    uint C;
+    uint as;           // per-example stride of the activation arena (floats)
+    uint chunksPerEx;  // ceil(n / CH)
+} p;
+
+shared float ds[CH][CM];
+shared float xs[CH][CM];
+shared float red[256];
+
+void main() {
+    const uint C = p.C, lid = gl_LocalInvocationID.x;
+    const uint ch = gl_WorkGroupID.x;
+    const uint b = ch / p.chunksPerEx;
+    const uint c0 = (ch % p.chunksPerEx) * CH;
+    const uint base = b * p.as;
+    const uint rows = min(CH, p.n - c0);
+    const uint W = p.K * C * C;
+    for (uint e = lid; e < CH * C; e += 256) {
+        uint r = e / C, i = e % C;
+        ds[r][i] = (r < rows) ? d[base + (c0 + r) * C + i] : 0.0;
+    }
+    memoryBarrierShared();
+    barrier();
+    const uint P = C * C;
+    // with P <= 256 pairs, G threads share each pair and split the rows; otherwise each thread takes pairs in turn
+    const uint G = P <= 256 ? 256 / P : 1;
+    for (uint k = 0; k < p.K; k++) {
+        for (uint e = lid; e < CH * C; e += 256) {
+            uint r = e / C, j = e % C;
+            xs[r][j] = (r < rows) ? x[base + (c0 + r + k * p.dil) * C + j] : 0.0;
+        }
+        memoryBarrierShared();
+        barrier();
+        if (P <= 256) {
+            if (lid < P * G) {
+                const uint q = lid % P, g = lid / P;
+                const uint j = q / C, i = q % C;
+                float acc = 0.0;
+                for (uint r = g; r < rows; r += G) acc += ds[r][i] * xs[r][j];
+                red[lid] = acc;
+            }
+            memoryBarrierShared();
+            barrier();
+            if (lid < P) {
+                float acc = 0.0;
+                for (uint g = 0; g < G; g++) acc += red[g * P + lid];
+                part[ch * W + k * P + lid] = acc;
+            }
+        } else {
+            for (uint q = lid; q < P; q += 256) {
+                uint j = q / C, i = q % C;
+                float acc = 0.0;
+                for (uint r = 0; r < rows; r++) acc += ds[r][i] * xs[r][j];
+                part[ch * W + k * P + q] = acc;
+            }
+        }
+        // the next tap overwrites xs and red: wait until everyone has read them
+        barrier();
+    }
+}

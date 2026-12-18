@@ -1,0 +1,32 @@
+#version 450
+// AdamW update (optim.cpp AdamW::step), one invocation per weight. kind: 0 = not updated (frozen tier or no gradient),
+// 1 = group 0 (ordinary weights), 2 = group 1 (FiLM and encoder weights, the boosted rate). Per group, on the host:
+//   decay = 1 - lr*WD,  stepSize = -lr/bc1   (bc1 = 1 - b1^t, bc2 = 1 - b2^t, sqrtBc2 = sqrt(bc2))
+//   w *= decay;  m = b1 m + (1-b1) g;  v = b2 v + (1-b2) g^2;  w += stepSize * m / (sqrt(v)/sqrtBc2 + eps)
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) buffer W     { float w[];    };
+layout(std430, binding = 1) readonly buffer G { float g[]; };
+layout(std430, binding = 2) buffer M     { float m[];    };
+layout(std430, binding = 3) buffer V     { float v[];    };
+layout(std430, binding = 4) readonly buffer Kind { float kind[]; };
+layout(push_constant) uniform P {
+    uint total;
+    float decay0, decay1;
+    float step0, step1;
+    float sqrtBc2;
+} p;
+const float B1 = 0.9, B2 = 0.999, C1 = 0.1, C2 = 0.001, EPS = 1e-8;
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= p.total) return;
+    int kd = int(kind[i] + 0.5);
+    if (kd == 0) return;
+    float decay = kd == 2 ? p.decay1 : p.decay0;
+    float stepSize = kd == 2 ? p.step1 : p.step0;
+    float gr = g[i];
+    w[i] *= decay;
+    m[i] = B1 * m[i] + C1 * gr;
+    v[i] = B2 * v[i] + C2 * gr * gr;
+    float denom = sqrt(v[i]) / p.sqrtBc2 + EPS;
+    w[i] += stepSize * m[i] / denom;
+}

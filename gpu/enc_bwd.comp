@@ -1,0 +1,45 @@
+#version 450
+// Knob encoder backward (tier_interleaved.inc encoderGrad): gradients accumulate onto the gradient buffers.
+//   d2[r]  = dcond[P+r] * (1 - cond[P+r]^2)                  (through the tanh)
+//   gEnc2b[r] += d2[r];  gEnc2[r*H+k] += d2[r] * silu(hidden[k])
+//   d1[k]  = sum_r d2[r] * enc2[r*H+k]
+//   dd[k]  = d1[k] * silu'(hidden[k]),  silu'(h) = s * (1 + h*(1-s)), s = sigmoid(h)
+//   gEnc1b[k] += dd[k];  gEnc1[k*P+p] += dd[k] * knobs[p]
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer Hid   { float hidden[]; }; // [H] saved
+layout(std430, binding = 1) readonly buffer Cond  { float cond[];   }; // [P+H] saved
+layout(std430, binding = 2) readonly buffer DCond { float dcond[];  }; // [P+H]
+layout(std430, binding = 3) readonly buffer Knobs { float knobs[];  }; // [P]
+layout(std430, binding = 4) readonly buffer E2    { float enc2[];   }; // [H][H]
+layout(std430, binding = 5) buffer GE1            { float gEnc1[];  }; // [H][P]
+layout(std430, binding = 6) buffer GE1b           { float gEnc1b[]; }; // [H]
+layout(std430, binding = 7) buffer GE2            { float gEnc2[];  }; // [H][H]
+layout(std430, binding = 8) buffer GE2b           { float gEnc2b[]; }; // [H]
+layout(push_constant) uniform P_ { uint P; uint H; } p;
+shared float d2[64];
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    if (tid < p.H) {
+        d2[tid] = dcond[p.P + tid] * (1.0 - cond[p.P + tid] * cond[p.P + tid]);
+    }
+    barrier();
+    if (tid < p.H) {
+        uint r = tid;
+        gEnc2b[r] += d2[r];
+        for (uint k = 0; k < p.H; k++) {
+            float h = hidden[k];
+            float s2 = h / (1.0 + exp(-h));
+            gEnc2[r * p.H + k] += d2[r] * s2;
+        }
+    }
+    if (tid < p.H) {
+        uint k = tid;
+        float d1 = 0.0;
+        for (uint r = 0; r < p.H; r++) d1 += d2[r] * enc2[r * p.H + k];
+        float h = hidden[k];
+        float sg = 1.0 / (1.0 + exp(-h));
+        float dd = d1 * sg * (1.0 + h * (1.0 - sg));
+        gEnc1b[k] += dd;
+        for (uint q = 0; q < p.P; q++) gEnc1[k * p.P + q] += dd * knobs[q];
+    }
+}

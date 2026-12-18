@@ -1,0 +1,64 @@
+#version 450
+// FiLM backward (tier_interleaved.inc filmBack, scalar path). One workgroup per channel c, so each channel's
+// sums over time are reduced in shared memory with no atomics:
+//   v  = da * (a<0 ? 0.01 : 1);  if AB>0: v *= 1 - q^2, q = (a<0 ? a/0.01 : a)/AB
+//   dg += v*hpre;  db += v;  d = v*gamma[c];  dh = d;  gmix += d*in[t];  gbias += d
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer Da    { float da[];    }; // [n][C]
+layout(std430, binding = 1) readonly buffer A     { float a[];     }; // [n][C] saved activation
+layout(std430, binding = 2) readonly buffer Hpre  { float hpre[];  }; // [n][C]
+layout(std430, binding = 3) readonly buffer In    { float inp[];   }; // [n]
+layout(std430, binding = 4) readonly buffer Gm    { float gm[];    }; // [C]
+layout(std430, binding = 5) writeonly buffer Dh   { float dh[];    }; // [n][C]
+layout(std430, binding = 6) buffer Dg             { float dg[];    }; // [C]
+layout(std430, binding = 7) buffer Db             { float db[];    }; // [C]
+layout(std430, binding = 8) buffer Gmix           { float gmix[];  }; // [C]
+layout(std430, binding = 9) buffer Gbias          { float gbias[]; }; // [C]
+
+layout(push_constant) uniform P {
+    uint n;
+    uint C;
+    float ab;
+} p;
+
+shared float sG[256], sB[256], sM[256], sO[256];
+
+void main() {
+    uint c = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    float gc = gm[c];
+    float pg = 0.0, pb = 0.0, pm = 0.0, po = 0.0;
+    for (uint t = tid; t < p.n; t += 256) {
+        uint idx = t * p.C + c;
+        float av = a[idx];
+        float v = da[idx] * (av < 0.0 ? 0.01 : 1.0);
+        if (p.ab > 0.0) {
+            float q = (av < 0.0 ? av / 0.01 : av) / p.ab;
+            v *= 1.0 - q * q;
+        }
+        pg += v * hpre[idx];
+        pb += v;
+        float d = v * gc;
+        dh[idx] = d;
+        pm += d * inp[t];
+        po += d;
+    }
+    sG[tid] = pg; sB[tid] = pb; sM[tid] = pm; sO[tid] = po;
+    barrier();
+    for (uint s = 128; s > 0; s >>= 1) {
+        if (tid < s) {
+            sG[tid] += sG[tid + s];
+            sB[tid] += sB[tid + s];
+            sM[tid] += sM[tid + s];
+            sO[tid] += sO[tid + s];
+        }
+        barrier();
+    }
+    if (tid == 0) {
+        dg[c] += sG[0];
+        db[c] += sB[0];
+        gmix[c] += sM[0];
+        gbias[c] += sO[0];
+    }
+}

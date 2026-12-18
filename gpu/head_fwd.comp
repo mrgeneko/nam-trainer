@@ -1,0 +1,20 @@
+#version 450
+// Skip head forward (tier_interleaved.inc runForward, final loop), one invocation per output sample t:
+//   yRaw[t] = hbias + sum_k sum_c hw[k*C+c] * skip[(t+k)*C+c]      (skip has HK-1 zero rows in front)
+//   yOut[t] = yRaw[t] * headScale
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer Skip { float skip[]; };  // [(T+HK-1)][C]
+layout(std430, binding = 1) readonly buffer Hw   { float hw[];   };  // [HK][C]
+layout(std430, binding = 2) writeonly buffer YRaw { float yRaw[]; }; // [T]
+layout(std430, binding = 3) writeonly buffer YOut { float yOut[]; }; // [T]
+layout(push_constant) uniform P { uint T; uint C; uint HK; float hbias; float headScale; } p;
+void main() {
+    uint t = gl_GlobalInvocationID.x;
+    if (t >= p.T) return;
+    float acc = p.hbias;
+    for (uint k = 0; k < p.HK; k++)
+        for (uint c = 0; c < p.C; c++)
+            acc += hw[k * p.C + c] * skip[(t + k) * p.C + c];
+    yRaw[t] = acc;
+    yOut[t] = acc * p.headScale;
+}

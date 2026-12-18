@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <stdexcept>
 #include <string>
+#include "profile.h"
 
 
 // Channel-major kernels win on x86 (Intel AVX2 about 13%, AVX-512 about 6%); on NEON and Zen 5 AVX2 the interleaved

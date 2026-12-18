@@ -1,0 +1,21 @@
+#version 450
+// Bias gradient of the 1x1 mixin (tier_interleaved.inc bwdLayer): gb[c] += sum_t d[t][c].
+// One workgroup per channel, shared-memory reduction over time (same pattern as film_bwd.comp).
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer D  { float d[];  }; // [n][C]
+layout(std430, binding = 1) buffer Gb          { float gb[]; }; // [C], accumulated
+layout(push_constant) uniform P { uint n; uint C; } p;
+shared float s[256];
+void main() {
+    uint c = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    float acc = 0.0;
+    for (uint t = tid; t < p.n; t += 256) acc += d[t * p.C + c];
+    s[tid] = acc;
+    barrier();
+    for (uint k = 128; k > 0; k >>= 1) {
+        if (tid < k) s[tid] += s[tid + k];
+        barrier();
+    }
+    if (tid == 0) gb[c] += s[0];
+}

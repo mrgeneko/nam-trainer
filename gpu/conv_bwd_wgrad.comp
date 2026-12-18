@@ -1,0 +1,39 @@
+#version 450
+// Backward convolution, weight gradient. One workgroup per weight element (k, j, i); its 256 threads split the samples
+// and reduce in shared memory. Accumulates onto G:
+//   G[(k*C+j)*C+i] += sum_t d[t][i] * x[t + k*dil][j]     (layout matches the forward weights wf)
+// Dispatch: K*C*C workgroups.
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer D { float d[]; }; // [n][C]
+layout(std430, binding = 1) readonly buffer X { float x[]; }; // [n + pad][C]
+layout(std430, binding = 2) buffer G          { float g[]; }; // [K][C][C], accumulated
+
+layout(push_constant) uniform P {
+    uint n;
+    uint dil;
+    uint K;
+    uint C;
+} p;
+
+shared float s[256];
+
+void main() {
+    uint idx = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    uint k = idx / (p.C * p.C);
+    uint rem = idx % (p.C * p.C);
+    uint j = rem / p.C;
+    uint i = rem % p.C;
+    float acc = 0.0;
+    for (uint t = tid; t < p.n; t += 256) {
+        acc += d[t * p.C + i] * x[(t + k * p.dil) * p.C + j];
+    }
+    s[tid] = acc;
+    barrier();
+    for (uint r = 128; r > 0; r >>= 1) {
+        if (tid < r) s[tid] += s[tid + r];
+        barrier();
+    }
+    if (tid == 0) g[idx] += s[0];
+}

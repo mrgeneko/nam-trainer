@@ -15,6 +15,7 @@ endif()
 # SIMD is chosen at build time.
 option(PNAM_NATIVE "Tune for the build machine (-march/-mcpu=native)" ON)
 option(PNAM_AVX512 "x86-64: use 16-wide AVX-512 kernels" OFF)
+option(PNAM_GPU "Build the Vulkan training tier (--device vulkan)" OFF)
 option(PNAM_STATIC "Link the runtime libraries into the binaries, for distribution (Linux, Windows)" OFF)
 if(PNAM_STATIC AND NOT APPLE)
   add_link_options(-static)
@@ -52,6 +53,12 @@ target_compile_options(pnam PUBLIC ${SIMD_FLAGS} PRIVATE -Wall -Wextra -Wno-unkn
 # only the numeric kernels use -ffast-math; the rest keeps IEEE NaN/Inf checks
 set_source_files_properties(src/model.cpp src/loss.cpp PROPERTIES COMPILE_OPTIONS "-O3;-ffast-math")
 target_link_libraries(pnam PUBLIC pffft Threads::Threads)
+if(PNAM_GPU)
+  find_package(Vulkan REQUIRED)
+  target_sources(pnam PRIVATE src/gpu_tier.cpp)
+  target_compile_definitions(pnam PUBLIC PNAM_WITH_GPU=1 PNAM_GPU_SHADER_DIR="${CMAKE_CURRENT_SOURCE_DIR}/src/gpu_shaders")
+  target_link_libraries(pnam PUBLIC Vulkan::Vulkan)
+endif()
 
 add_custom_target(pnam-version
   BYPRODUCTS ${CMAKE_CURRENT_BINARY_DIR}/generated/pnam_version.h

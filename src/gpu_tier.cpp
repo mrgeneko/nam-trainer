@@ -1,0 +1,709 @@
+// SPDX-License-Identifier: MIT
+// See gpu_tier.h. Mirrors tier_interleaved.inc stage by stage. Each GPU stage uses a kernel checked on its own by the
+// tests in this folder (conv_fwd_test, bwd_conv_test, film_test, mixin_test, head_test, input_gain via gpu_tier_test,
+// and batch_test for the batched path).
+//
+// Layout: the parameter arena is shared by all examples. The activation arena holds one copy per example at a fixed
+// stride (as floats); every kernel reads and writes example b at b*as from its bound offset, with b = group y.
+#include "gpu_tier.h"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+#include <stdexcept>
+#include <string>
+
+#include "vk_util.h"
+
+namespace pnam::gpu {
+namespace {
+
+constexpr int HK = HEAD_KERNEL;
+constexpr size_t ALIGN = 256; // byte alignment of every sub-range (storage buffer offset alignment)
+constexpr uint32_t WG_CHUNK = 128; // samples per weight-gradient chunk (conv_bwd_wgrad_part.comp: CH)
+using Push = std::array<uint32_t, 8>;
+
+uint32_t FB(float f) {
+	uint32_t u;
+	std::memcpy(&u, &f, 4);
+	return u;
+}
+
+int padOf(int i) { return (KERNEL[i] - 1) * DILATION[i]; }
+int padMaxOf() {
+	int m = 0;
+	for (int i = 0; i < NL; i++) m = std::max(m, padOf(i));
+	return m;
+}
+
+// ---- shared device, pipelines and the GPU lock (one device, one queue) ----
+struct Shared {
+	vku::Ctx ctx;
+	std::mutex mu;
+	vku::Pipe convFilm, convRes, convBwdDx, wgradPart[3], wgradReduce, filmBwd, mixinBgPart, headFwd, headDskip, headReduce,
+	    inputGain;
+};
+
+#ifndef PNAM_GPU_SHADER_DIR
+#define PNAM_GPU_SHADER_DIR "."
+#endif
+// $PNAM_GPU_SHADERS overrides the shader folder built into the binary
+std::string shaderPath(const char* name) {
+	const char* dir = std::getenv("PNAM_GPU_SHADERS");
+	return std::string(dir ? dir : PNAM_GPU_SHADER_DIR) + "/" + name;
+}
+
+constexpr uint32_t PUSH_BYTES = 8 * sizeof(uint32_t);
+
+Shared& shared() {
+	static Shared* s = [] {
+		auto* sh = new Shared;
+		vku::init(sh->ctx);
+		auto& c = sh->ctx;
+		sh->convFilm = vku::makePipe(c, shaderPath("conv_film_fwd.spv").c_str(), 10, PUSH_BYTES);
+		sh->convRes = vku::makePipe(c, shaderPath("conv_res_fwd.spv").c_str(), 5, PUSH_BYTES);
+		sh->convBwdDx = vku::makePipe(c, shaderPath("conv_bwd_dx.spv").c_str(), 3, PUSH_BYTES);
+		for (int v = 0; v < 3; v++) // tile sizes 8, 16, 32 channels
+			sh->wgradPart[v] = vku::makePipe(c, shaderPath(("conv_bwd_wgrad_part" + std::to_string(8 << v) + ".spv").c_str()).c_str(), 3, PUSH_BYTES);
+		sh->wgradReduce = vku::makePipe(c, shaderPath("conv_bwd_wgrad_reduce.spv").c_str(), 2, PUSH_BYTES);
+		sh->filmBwd = vku::makePipe(c, shaderPath("film_bwd.spv").c_str(), 10, PUSH_BYTES);
+		sh->mixinBgPart = vku::makePipe(c, shaderPath("mixin_bias_part.spv").c_str(), 2, PUSH_BYTES);
+		sh->headFwd = vku::makePipe(c, shaderPath("head_fwd.spv").c_str(), 4, PUSH_BYTES);
+		sh->headDskip = vku::makePipe(c, shaderPath("head_bwd_dskip.spv").c_str(), 3, PUSH_BYTES);
+		sh->headReduce = vku::makePipe(c, shaderPath("head_bwd_reduce.spv").c_str(), 6, PUSH_BYTES);
+		sh->inputGain = vku::makePipe(c, shaderPath("input_gain.spv").c_str(), 3, PUSH_BYTES);
+		return sh;
+	}();
+	return *s;
+}
+
+// ---- arenas: one device buffer per kind, sub-ranges by byte offset ----
+struct Arena {
+	vku::Buf buf{};
+	size_t top = 0; // bytes planned so far
+};
+struct Ref {
+	size_t off = 0; // bytes, of example 0 for the activation arena
+	size_t n = 0;   // floats
+};
+Ref take(Arena& a, size_t floats) {
+	Ref r;
+	r.off = (a.top + ALIGN - 1) / ALIGN * ALIGN;
+	r.n = floats;
+	a.top = r.off + floats * sizeof(float);
+	return r;
+}
+Ref sub(Ref r, size_t floatOff, size_t floats) { return {r.off + floatOff * sizeof(float), floats}; }
+
+struct Bind {
+	VkBuffer buf;
+	VkDeviceSize off;
+};
+Bind bind(const Arena& a, Ref r) { return {a.buf.b, r.off}; }
+Bind bindOff(const Arena& a, size_t byteOff) { return {a.buf.b, byteOff}; }
+
+// Records one command buffer, then submits and waits. Holds the GPU lock for its lifetime.
+class Batch {
+public:
+	Batch() : c_(shared().ctx), lock_(shared().mu) {
+		vkResetDescriptorPool(c_.dev, c_.dpool, 0);
+		VkCommandBufferAllocateInfo cba{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+		cba.commandPool = c_.pool;
+		cba.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+		cba.commandBufferCount = 1;
+		VK(vkAllocateCommandBuffers(c_.dev, &cba, &cb_));
+		VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+		bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+		VK(vkBeginCommandBuffer(cb_, &bi));
+	}
+	// fills are not ordered against each other: call sync() after a group of them
+	void fill(const Arena& a, size_t byteOff, size_t bytes) { vkCmdFillBuffer(cb_, a.buf.b, byteOff, bytes, 0); }
+	void copyRegions(VkBuffer src, VkBuffer dst, const std::vector<VkBufferCopy>& rc) {
+		if (rc.empty()) return;
+		vkCmdCopyBuffer(cb_, src, dst, static_cast<uint32_t>(rc.size()), rc.data());
+		sync();
+	}
+	void sync() { barrier(); }
+	void dispatch(const vku::Pipe& p, const std::vector<Bind>& binds, const Push& push, uint32_t gx, uint32_t gy) {
+		VkDescriptorSetAllocateInfo dsa{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+		dsa.descriptorPool = c_.dpool;
+		dsa.descriptorSetCount = 1;
+		dsa.pSetLayouts = &p.dsl;
+		VkDescriptorSet ds;
+		VK(vkAllocateDescriptorSets(c_.dev, &dsa, &ds));
+		std::vector<VkDescriptorBufferInfo> infos(binds.size());
+		std::vector<VkWriteDescriptorSet> writes(binds.size());
+		for (size_t i = 0; i < binds.size(); i++) {
+			infos[i] = {binds[i].buf, binds[i].off, VK_WHOLE_SIZE};
+			writes[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+			writes[i].dstSet = ds;
+			writes[i].dstBinding = static_cast<uint32_t>(i);
+			writes[i].descriptorCount = 1;
+			writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+			writes[i].pBufferInfo = &infos[i];
+		}
+		vkUpdateDescriptorSets(c_.dev, static_cast<uint32_t>(writes.size()), writes.data(), 0, nullptr);
+		vkCmdBindPipeline(cb_, VK_PIPELINE_BIND_POINT_COMPUTE, p.p);
+		vkCmdBindDescriptorSets(cb_, VK_PIPELINE_BIND_POINT_COMPUTE, p.pl, 0, 1, &ds, 0, nullptr);
+		vkCmdPushConstants(cb_, p.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, PUSH_BYTES, push.data());
+		vkCmdDispatch(cb_, gx, gy, 1);
+		barrier();
+	}
+	// ends, submits and waits; afterwards the results can be read
+	void run() {
+		VK(vkEndCommandBuffer(cb_));
+		VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+		VkFence fence;
+		VK(vkCreateFence(c_.dev, &fi, nullptr, &fence));
+		VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+		si.commandBufferCount = 1;
+		si.pCommandBuffers = &cb_;
+		VK(vkQueueSubmit(c_.queue, 1, &si, fence));
+		VK(vkWaitForFences(c_.dev, 1, &fence, VK_TRUE, UINT64_MAX));
+		vkDestroyFence(c_.dev, fence, nullptr);
+		vkFreeCommandBuffers(c_.dev, c_.pool, 1, &cb_);
+	}
+
+private:
+	void barrier() {
+		VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+		mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+		mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT |
+		                   VK_ACCESS_TRANSFER_WRITE_BIT;
+		const VkPipelineStageFlags st = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
+		vkCmdPipelineBarrier(cb_, st, st, 0, 1, &mb, 0, nullptr, 0, nullptr);
+	}
+	vku::Ctx& c_;
+	std::lock_guard<std::mutex> lock_;
+	VkCommandBuffer cb_{};
+};
+
+// ---- host-side control math: the same formulas as tier_interleaved.inc and model.cpp ----
+float sigmoidF(float x) { return 1.f / (1.f + std::exp(-x)); }
+float siluF(float x) { return x * sigmoidF(x); }
+void boundGamma(float G, float raw, float& g, float& d) {
+	if (G > 0.f) {
+		const float t = std::tanh((raw - 1.f) / G);
+		g = 1.f + G * t;
+		d = 1.f - t * t;
+	} else if (G < 0.f) {
+		const float a = -G;
+		const float s = 1.f / (1.f + std::exp(-((1.f + a) / a * (raw - 1.f) - std::log(a))));
+		g = (1.f + a) * s;
+		d = (1.f + a) * (1.f + a) / a * s * (1.f - s);
+	} else {
+		g = raw;
+		d = 1.f;
+	}
+}
+void boundBeta(float B, float raw, float& b, float& d) {
+	if (B > 0.f) {
+		const float t = std::tanh(raw / B);
+		b = B * t;
+		d = 1.f - t * t;
+	} else {
+		b = raw;
+		d = 1.f;
+	}
+}
+
+class GpuTier final : public Tier {
+public:
+	GpuTier(const Layout& lo, size_t len, size_t cap)
+	    : lo_(lo), T_(static_cast<uint32_t>(len)), cap_(static_cast<uint32_t>(cap)), c_(lo.C), P_(lo.P), H_(lo.H),
+	      D_(lo.D), padMax_(padMaxOf()) {
+		if (c_ < 1) throw std::runtime_error("gpu tier: no channels");
+		if (cap_ < 1) throw std::runtime_error("gpu tier: capacity must be at least 1");
+		plan();
+	}
+
+	size_t length() const override { return T_; }
+
+	void forward(const float* w, const float* audio, const float* knobs, float* y) override {
+		runBatch(1, w, audio, knobs, nullptr, nullptr, y);
+	}
+
+	double step(const float* w, const float* audio, const float* knobs, const LossFn& lossFn, float* grad,
+	            float* y) override {
+		BatchLossFn fn = [&](long, const float* yy, float* dd) { return lossFn(yy, dd); };
+		return runBatch(1, w, audio, knobs, &fn, grad, y);
+	}
+
+	void stepBatch(long B, const float* w, const float* audio, const float* knobs, long P, const BatchLossFn& loss,
+	               float* grad) override {
+		if (P != P_) throw std::runtime_error("gpu tier: knob count mismatch");
+		runBatch(B, w, audio, knobs, &loss, grad, nullptr);
+	}
+
+private:
+	struct LayerRefs {
+		Ref wf, wt, gwf, l1f, l1t, gl1, bias, mix, l1b, gl1b; // parameter arena (shared by examples)
+		Ref gm, bt, fdg, fdb, fgmix, fgbias;                  // activation arena: per example (FiLM and partials)
+		Ref x, hpre, a;                                       // activation arena
+	};
+	// per-example host state of the control path
+	struct Ctl {
+		std::vector<float> cond, hidden;
+		std::vector<float> gm[NL], bt[NL], gfac[NL], bfac[NL];
+	};
+
+	Layout lo_;
+	uint32_t T_, cap_;
+	int c_, P_, H_, D_;
+	int padMax_;
+	uint32_t as_ = 0; // per-example stride of the activation arena, floats
+	size_t paBytes_ = 0, aaBytesOne_ = 0;
+
+	Arena pa_, aa_, wsA_;                           // device-local; wsA_: weight-gradient partial sums
+	vku::Buf paStage_, ioAudio_, ioCtl_, ioDy_, ioOut_; // host-visible staging and I/O
+	char *paStageMap_ = nullptr, *ioAudioMap_ = nullptr, *ioCtlMap_ = nullptr, *ioDyMap_ = nullptr, *ioOutMap_ = nullptr;
+	std::vector<float> paHost_; // host image of the parameter arena (weights)
+	LayerRefs L_[NL];
+	Ref hw_, ghw_, ghbias_, gscale_, rech_;                             // parameter arena
+	Ref inp_, sk_, dskip_, yRaw_, yOut_d_, dyd_, da_, dh_, dxs_;  // activation arena
+
+	// host copies
+	std::vector<float> hostW_, audioH_, yOut_, dy_, outH_;
+	std::vector<Ctl> ctl_;
+	float hbias_ = 0, headScale_ = 1;
+
+	// Plans both arenas. The same sequence of take() calls is made twice: once to measure, once after allocation.
+	template <class F> void build(F&& alloc) {
+		const size_t c = c_, T = T_;
+		for (int i = 0; i < NL; i++) {
+			LayerRefs& L = L_[i];
+			const size_t K = KERNEL[i];
+			L.wf = alloc(pa_, K * c * c);
+			L.wt = alloc(pa_, K * c * c);
+			L.gwf = alloc(pa_, K * c * c);
+			L.l1f = alloc(pa_, c * c);
+			L.l1t = alloc(pa_, c * c);
+			L.gl1 = alloc(pa_, c * c);
+			L.bias = alloc(pa_, c);
+			L.mix = alloc(pa_, c);
+			L.l1b = alloc(pa_, c);
+			L.gl1b = alloc(pa_, c);
+			L.gm = alloc(aa_, c);
+			L.bt = alloc(aa_, c);
+			L.fdg = alloc(aa_, c);
+			L.fdb = alloc(aa_, c);
+			L.fgmix = alloc(aa_, c);
+			L.fgbias = alloc(aa_, c);
+			L.x = alloc(aa_, (padMax_ + T) * c);
+			L.hpre = alloc(aa_, T * c);
+			L.a = alloc(aa_, T * c);
+		}
+		hw_ = alloc(pa_, HK * c);
+		ghw_ = alloc(pa_, HK * c);
+		ghbias_ = alloc(pa_, 1);
+		gscale_ = alloc(pa_, 1);
+		rech_ = alloc(pa_, c);
+		inp_ = alloc(aa_, T);
+		sk_ = alloc(aa_, (HK - 1 + T) * c);
+		dskip_ = alloc(aa_, (HK - 1 + T) * c);
+		yRaw_ = alloc(aa_, T);
+		yOut_d_ = alloc(aa_, T);
+		dyd_ = alloc(aa_, T);
+		da_ = alloc(aa_, T * c);
+		dh_ = alloc(aa_, (T + padMax_) * c);
+		dxs_ = alloc(aa_, T * c);
+	}
+
+	void plan() {
+		build([](Arena& a, size_t n) {
+			a.top = (a.top + ALIGN - 1) / ALIGN * ALIGN;
+			Ref r{a.top, n};
+			a.top += n * sizeof(float);
+			return r;
+		});
+		auto& c = shared().ctx;
+		const VkBufferUsageFlags devUse = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+		                                  VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+		const VkBufferUsageFlags hostUse = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+		const size_t paBytes = pa_.top, aaOne = aa_.top;
+		pa_.top = aa_.top = 0;
+		build([](Arena& a, size_t n) { return take(a, n); });
+		if (pa_.top != paBytes || aa_.top != aaOne) throw std::logic_error("gpu tier: arena plan mismatch");
+		paBytes_ = paBytes;
+		aaBytesOne_ = (aaOne + ALIGN - 1) / ALIGN * ALIGN;
+		as_ = static_cast<uint32_t>(aaBytesOne_ / sizeof(float));
+		pa_.buf = vku::makeBufUsage(c, paBytes_, devUse, true);
+		aa_.buf = vku::makeBufUsage(c, aaBytesOne_ * cap_, devUse, true);
+		int maxK = 0;
+		for (int i = 0; i < NL; i++) maxK = std::max(maxK, KERNEL[i]);
+		const size_t chunksMax = cap_ * ((T_ + WG_CHUNK - 1) / WG_CHUNK);
+		wsA_.buf = vku::makeBufUsage(c, chunksMax * maxK * c_ * c_ * sizeof(float), devUse, true);
+		paHost_.assign(paBytes_ / sizeof(float), 0.f);
+		paStage_ = vku::makeBufUsage(c, paBytes_, hostUse, false);
+		const size_t T = T_, C = c_;
+		ioAudio_ = vku::makeBufUsage(c, cap_ * T * sizeof(float), hostUse, false);
+		ioDy_ = vku::makeBufUsage(c, cap_ * T * sizeof(float), hostUse, false);
+		ioCtl_ = vku::makeBufUsage(c, cap_ * NL * 2 * C * sizeof(float), hostUse, false);
+		ioOut_ = vku::makeBufReadback(c, cap_ * (T * C + static_cast<size_t>(NL) * 4 * C) * sizeof(float), hostUse);
+		void* m = nullptr;
+		VK(vkMapMemory(c.dev, paStage_.m, 0, paBytes_, 0, &m)); paStageMap_ = static_cast<char*>(m);
+		VK(vkMapMemory(c.dev, ioAudio_.m, 0, VK_WHOLE_SIZE, 0, &m)); ioAudioMap_ = static_cast<char*>(m);
+		VK(vkMapMemory(c.dev, ioDy_.m, 0, VK_WHOLE_SIZE, 0, &m)); ioDyMap_ = static_cast<char*>(m);
+		VK(vkMapMemory(c.dev, ioCtl_.m, 0, VK_WHOLE_SIZE, 0, &m)); ioCtlMap_ = static_cast<char*>(m);
+		VK(vkMapMemory(c.dev, ioOut_.m, 0, VK_WHOLE_SIZE, 0, &m)); ioOutMap_ = static_cast<char*>(m);
+		audioH_.assign(cap_ * T, 0.f);
+		yOut_.assign(cap_ * T, 0.f);
+		dy_.assign(cap_ * T, 0.f);
+		ctl_.resize(cap_);
+	}
+
+	void paRead(Ref r, float* dst, size_t n) {
+		std::memcpy(dst, reinterpret_cast<const float*>(paStageMap_) + r.off / 4, n * sizeof(float));
+	}
+	void paWrite(Ref r, const float* src, size_t n) { std::memcpy(paHost_.data() + r.off / 4, src, n * sizeof(float)); }
+	// Byte offsets into the host-visible output buffer (floats in units of 4 bytes).
+	size_t outDxs(uint32_t e) const { return static_cast<size_t>(e) * T_ * c_ * sizeof(float); }
+	size_t outPart(uint32_t e, int l, int kind) const {
+		return (static_cast<size_t>(cap_) * T_ * c_ + (static_cast<size_t>(e) * NL + l) * 4 * c_ + static_cast<size_t>(kind) * c_) *
+		       sizeof(float);
+	}
+	size_t aaOff(Ref r, uint32_t e) const { return r.off + static_cast<size_t>(e) * aaBytesOne_; }
+
+	// Weights in kernel layout (tier_interleaved.inc load()), uploaded to the parameter arena.
+	void load(const float* w) {
+		hostW_.assign(w, w + lo_.total);
+		const int c = c_;
+		for (int l = 0; l < NL; l++) {
+			const LayerRefs& L = L_[l];
+			const auto& o = lo_.l[l];
+			const int K = KERNEL[l];
+			std::vector<float> wf(K * c * c), wt(K * c * c), l1f(c * c), l1t(c * c);
+			for (int i = 0; i < c; i++)
+				for (int j = 0; j < c; j++) {
+					for (int k = 0; k < K; k++) {
+						const float v = w[o.conv + static_cast<size_t>(i * c + j) * K + k];
+						wf[(k * c + j) * c + i] = v;
+						wt[((K - 1 - k) * c + i) * c + j] = v;
+					}
+					l1f[j * c + i] = l1t[i * c + j] = w[o.l1 + i * c + j];
+				}
+			std::vector<float> mix(c), bias(c), l1b(c);
+			for (int i = 0; i < c; i++) {
+				mix[i] = w[o.mix + i];
+				bias[i] = w[o.convb + i];
+				l1b[i] = w[o.l1b + i];
+			}
+			paWrite(L.wf, wf.data(), wf.size());
+			paWrite(L.wt, wt.data(), wt.size());
+			paWrite(L.l1f, l1f.data(), l1f.size());
+			paWrite(L.l1t, l1t.data(), l1t.size());
+			paWrite(L.mix, mix.data(), mix.size());
+			paWrite(L.bias, bias.data(), bias.size());
+			paWrite(L.l1b, l1b.data(), l1b.size());
+		}
+		std::vector<float> hw(HK * c), rech(c);
+		for (int k = 0; k < HK; k++)
+			for (int j = 0; j < c; j++) hw[k * c + j] = w[lo_.head + j * HK + k];
+		for (int j = 0; j < c; j++) rech[j] = w[lo_.rech + j];
+		paWrite(hw_, hw.data(), hw.size());
+		paWrite(rech_, rech.data(), rech.size());
+		hbias_ = w[lo_.head + HK * c];
+		headScale_ = w[lo_.total - 1];
+	}
+
+	// Knob encoder and FiLM gamma/beta per layer for one example, as control() in tier_interleaved.inc.
+	void control(const float* w, const float* knobs, Ctl& k) {
+		const int P = P_, H = H_, c = c_, D = D_;
+		k.cond.assign(D, 0.f);
+		k.hidden.assign(H, 0.f);
+		std::copy(knobs, knobs + P, k.cond.begin());
+		for (int r = 0; r < H; r++) {
+			float v = w[lo_.enc1b + r];
+			for (int p = 0; p < P; p++) v += w[lo_.enc1 + static_cast<size_t>(r) * P + p] * knobs[p];
+			k.hidden[r] = v;
+		}
+		for (int r = 0; r < H; r++) {
+			float v = w[lo_.enc2b + r];
+			for (int q = 0; q < H; q++) v += w[lo_.enc2 + static_cast<size_t>(r) * H + q] * siluF(k.hidden[q]);
+			k.cond[P + r] = std::tanh(v);
+		}
+		for (int l = 0; l < NL; l++) {
+			k.gm[l].assign(c, 0.f);
+			k.bt[l].assign(c, 0.f);
+			k.gfac[l].assign(c, 1.f);
+			k.bfac[l].assign(c, 1.f);
+			for (int r = 0; r < 2 * c; r++) {
+				float v = w[lo_.l[l].filmb + r];
+				for (int p = 0; p < D; p++) v += w[lo_.l[l].film + static_cast<size_t>(r) * D + p] * k.cond[p];
+				if (r < c) boundGamma(lo_.gammaBound, v, k.gm[l][r], k.gfac[l][r]);
+				else boundBeta(lo_.betaBound, v, k.bt[l][r - c], k.bfac[l][r - c]);
+			}
+		}
+	}
+
+	// Runs B examples. loss == nullptr: forward only. grad != nullptr: backward, accumulated over the batch.
+	double runBatch(long B, const float* w, const float* audio, const float* knobs, const BatchLossFn* loss,
+	                float* grad, float* y) {
+		if (B < 1 || B > cap_) throw std::runtime_error("gpu tier: batch size outside the tier capacity");
+		const uint32_t n = static_cast<uint32_t>(B);
+		const size_t T = T_, C = c_;
+		load(w);
+		for (uint32_t e = 0; e < n; e++) control(w, knobs + e * P_, ctl_[e]);
+		std::memcpy(audioH_.data(), audio, n * T * sizeof(float));
+		std::memcpy(ioAudioMap_, audio, n * T * sizeof(float));
+		for (uint32_t e = 0; e < n; e++)
+			for (int l = 0; l < NL; l++) {
+				float* dst = reinterpret_cast<float*>(ioCtlMap_) + (static_cast<size_t>(e) * NL + l) * 2 * C;
+				std::memcpy(dst, ctl_[e].gm[l].data(), C * sizeof(float));
+				std::memcpy(dst + C, ctl_[e].bt[l].data(), C * sizeof(float));
+			}
+		std::memcpy(paStageMap_, paHost_.data(), paBytes_);
+		forwardBatch(n);
+		double total = 0;
+		if (loss)
+			for (uint32_t e = 0; e < n; e++) total += (*loss)(e, yOut_.data() + e * T, dy_.data() + e * T);
+		if (grad) {
+			std::memcpy(ioDyMap_, dy_.data(), n * T * sizeof(float));
+			backwardBatch(n);
+			finishGradient(n, grad);
+		}
+		if (y) std::memcpy(y, yOut_.data(), T * sizeof(float));
+		return total;
+	}
+
+	void forwardBatch(uint32_t n) {
+		const uint32_t T = T_, c = c_, as = as_;
+		const uint32_t fillBytes = static_cast<uint32_t>(aaBytesOne_ * n);
+		Batch b;
+		b.copyRegions(paStage_.b, pa_.buf.b, {{0, 0, paBytes_}});
+		// zero the whole activation arena (pads and skip accumulator start at zero), then fill it from the host
+		b.fill(aa_, 0, fillBytes);
+		b.sync();
+		std::vector<VkBufferCopy> rc;
+		for (uint32_t e = 0; e < n; e++) rc.push_back({e * T * sizeof(float), aaOff(inp_, e), T * sizeof(float)});
+		b.copyRegions(ioAudio_.b, aa_.buf.b, rc);
+		rc.clear();
+		for (uint32_t e = 0; e < n; e++)
+			for (int l = 0; l < NL; l++) {
+				const size_t src = (static_cast<size_t>(e) * NL + l) * 2 * c * sizeof(float);
+				rc.push_back({src, aaOff(L_[l].gm, e), c * sizeof(float)});
+				rc.push_back({src + c * sizeof(float), aaOff(L_[l].bt, e), c * sizeof(float)});
+			}
+		b.copyRegions(ioCtl_.b, aa_.buf.b, rc);
+
+		// x0 = rech * input, stored after the front pad
+		b.dispatch(shared().inputGain, {bind(aa_, inp_), bind(pa_, rech_), bindOff(aa_, sub(L_[0].x, padMax_ * c, T * c).off)},
+		           {T, c, as}, (T * c + 63) / 64, n);
+		for (int i = 0; i < NL; i++) {
+			const LayerRefs& L = L_[i];
+			const uint32_t K = KERNEL[i], dil = DILATION[i], pad = padOf(i);
+			// conv: reads x from (padMax - pad) so that tap k of sample t is storage row t + k*dil
+			const Ref xv = sub(L.x, (padMax_ - pad) * c, (pad + T) * c);
+			// conv + FiLM in one kernel: h = conv + mix*in, a = bounded leaky(h*gm + bt), sk += a
+			b.dispatch(shared().convFilm,
+			           {bindOff(aa_, xv.off), bind(pa_, L.wf), bind(pa_, L.bias), bind(aa_, L.hpre), bind(aa_, inp_),
+			            bind(aa_, L.gm), bind(aa_, L.bt), bind(pa_, L.mix), bind(aa_, L.a),
+			            bindOff(aa_, sub(sk_, (HK - 1) * c, T * c).off)},
+			           {T, dil, K, c, as, FB(lo_.actBound)}, (T * c + 63) / 64, n);
+			if (i < NL - 1) {
+				// mixin: x_{i+1} = x_i + conv1x1(a) + bias, in one kernel
+				const Ref xr = sub(L.x, padMax_ * c, T * c), xn = sub(L_[i + 1].x, padMax_ * c, T * c);
+				b.dispatch(shared().convRes,
+				           {bind(aa_, L.a), bind(pa_, L.l1f), bind(pa_, L.l1b), bindOff(aa_, xr.off), bindOff(aa_, xn.off)},
+				           {T, c, as}, (T * c + 63) / 64, n);
+			}
+		}
+		b.dispatch(shared().headFwd, {bind(aa_, sk_), bind(pa_, hw_), bind(aa_, yRaw_), bind(aa_, yOut_d_)},
+		           {T, c, HK, FB(hbias_), FB(headScale_), as}, (T + 63) / 64, n);
+		rc.clear();
+		for (uint32_t e = 0; e < n; e++) rc.push_back({aaOff(yOut_d_, e), e * T * sizeof(float), T * sizeof(float)});
+		b.copyRegions(aa_.buf.b, ioOut_.b, rc);
+		b.run();
+		vku::invalidate(shared().ctx, ioOut_, 0);
+		std::memcpy(yOut_.data(), ioOutMap_, n * T * sizeof(float));
+	}
+
+	// g[k][j][i] += sum over the batch of d[t][i] * x[t + k*dil][j]: chunk partial sums, then a reduce over chunks
+	void wgrad(Batch& b, Bind d, Bind x, Ref g, uint32_t T, uint32_t dil, uint32_t K, uint32_t c, uint32_t n,
+	           uint32_t as) {
+		const uint32_t chunksPerEx = (T + WG_CHUNK - 1) / WG_CHUNK, nChunks = n * chunksPerEx, W = K * c * c;
+		const Bind ws{wsA_.buf.b, 0};
+		const int variant = c <= 8 ? 0 : c <= 16 ? 1 : 2;
+		b.dispatch(shared().wgradPart[variant], {d, x, ws}, {T, dil, K, c, as, chunksPerEx}, nChunks, 1);
+		b.dispatch(shared().wgradReduce, {ws, bind(pa_, g)}, {W, nChunks}, W, 1);
+	}
+
+	void backwardBatch(uint32_t n) {
+		const uint32_t T = T_, c = c_, as = as_;
+		Batch b;
+		std::vector<VkBufferCopy> rc;
+		for (uint32_t e = 0; e < n; e++) rc.push_back({e * T * sizeof(float), aaOff(dyd_, e), T * sizeof(float)});
+		b.copyRegions(ioDy_.b, aa_.buf.b, rc);
+		// parameter gradient accumulators start at zero; activation gradients are zeroed per example
+		for (int i = 0; i < NL; i++) {
+			const LayerRefs& L = L_[i];
+			for (Ref r : {L.gwf, L.gl1, L.gl1b}) b.fill(pa_, r.off, r.n * sizeof(float));
+		}
+		b.fill(pa_, ghw_.off, ghw_.n * sizeof(float));
+		b.fill(pa_, ghbias_.off, ghbias_.n * sizeof(float));
+		b.fill(pa_, gscale_.off, gscale_.n * sizeof(float));
+		for (uint32_t e = 0; e < n; e++) {
+			b.fill(aa_, aaOff(dh_, e), dh_.n * sizeof(float));
+			b.fill(aa_, aaOff(dxs_, e), dxs_.n * sizeof(float));
+		}
+		b.sync();
+		// head: gradient into the skip accumulator, and the head's weight, bias and scale gradients
+		b.dispatch(shared().headDskip, {bind(aa_, dyd_), bind(pa_, hw_), bind(aa_, dskip_)},
+		           {T, c, HK, FB(hbias_), FB(headScale_), as}, ((T + HK - 1) * c + 63) / 64, n);
+		b.dispatch(shared().headReduce,
+		           {bind(aa_, sk_), bind(aa_, dyd_), bind(aa_, yRaw_), bind(pa_, ghw_), bind(pa_, ghbias_), bind(pa_, gscale_)},
+		           {T, c, HK, FB(hbias_), FB(headScale_), as, n}, HK * c + 2, 1);
+		for (int i = NL - 1; i >= 0; i--) {
+			const LayerRefs& L = L_[i];
+			const uint32_t K = KERNEL[i], dil = DILATION[i], pad = padOf(i);
+			const Ref dsRows = sub(dskip_, (HK - 1) * c, T * c);
+			rc.clear();
+			for (uint32_t e = 0; e < n; e++) rc.push_back({aaOff(dsRows, e), aaOff(da_, e), T * c * sizeof(float)});
+			if (i < NL - 1) {
+				// da = ds + conv1x1^T(dx); mixin bias and weight gradients from dx and a
+				b.copyRegions(aa_.buf.b, aa_.buf.b, rc);
+				b.dispatch(shared().convBwdDx, {bind(aa_, dxs_), bind(pa_, L.l1t), bind(aa_, da_)}, {T, 0, 1, c, as},
+				           (T * c + 63) / 64, n);
+				// mixin bias gradient: chunk partial sums, then the same reduce as the weight gradient
+				const uint32_t chunksPerEx = (T + WG_CHUNK - 1) / WG_CHUNK, nChunks = n * chunksPerEx;
+				const Bind ws{wsA_.buf.b, 0};
+				b.dispatch(shared().mixinBgPart, {bind(aa_, dxs_), ws}, {T, c, as, chunksPerEx}, nChunks, 1);
+				b.dispatch(shared().wgradReduce, {ws, bind(pa_, L.gl1b)}, {c, nChunks}, c, 1);
+				wgrad(b, bind(aa_, dxs_), bind(aa_, L.a), L.gl1, T, 0, 1, c, n, as);
+			} else {
+				b.copyRegions(aa_.buf.b, aa_.buf.b, rc);
+			}
+			// FiLM backward: dh, and the per-example partial gain, bias, mixin and bias gradients
+			b.dispatch(shared().filmBwd,
+			           {bind(aa_, da_), bind(aa_, L.a), bind(aa_, L.hpre), bind(aa_, inp_), bind(aa_, L.gm), bind(aa_, dh_),
+			            bind(aa_, L.fdg), bind(aa_, L.fdb), bind(aa_, L.fgmix), bind(aa_, L.fgbias)},
+			           {T, c, FB(lo_.actBound), as}, c, n);
+			// conv: weight gradient from dh and the saved input, then dx += conv^T(dh)
+			const Ref xv = sub(L.x, (padMax_ - pad) * c, (pad + T) * c);
+			wgrad(b, bind(aa_, dh_), bindOff(aa_, xv.off), L.gwf, T, dil, K, c, n, as);
+			b.dispatch(shared().convBwdDx, {bind(aa_, dh_), bind(pa_, L.wt), bind(aa_, dxs_)}, {T, dil, K, c, as},
+			           (T * c + 63) / 64, n);
+		}
+		rc.clear();
+		for (uint32_t e = 0; e < n; e++) rc.push_back({aaOff(dxs_, e), outDxs(e), T * c * sizeof(float)});
+		for (uint32_t e = 0; e < n; e++)
+			for (int l = 0; l < NL; l++) {
+				rc.push_back({aaOff(L_[l].fdg, e), outPart(e, l, 0), c * sizeof(float)});
+				rc.push_back({aaOff(L_[l].fdb, e), outPart(e, l, 1), c * sizeof(float)});
+				rc.push_back({aaOff(L_[l].fgmix, e), outPart(e, l, 2), c * sizeof(float)});
+				rc.push_back({aaOff(L_[l].fgbias, e), outPart(e, l, 3), c * sizeof(float)});
+			}
+		b.copyRegions(aa_.buf.b, ioOut_.b, rc);
+		b.copyRegions(pa_.buf.b, paStage_.b, {{0, 0, paBytes_}});
+		b.run();
+		vku::invalidate(shared().ctx, ioOut_, 0);
+		vku::invalidate(shared().ctx, paStage_, 0);
+	}
+
+	// Reads the accumulators and maps them into the export layout, as addGrad() in tier_interleaved.inc.
+	void finishGradient(uint32_t n, float* out) {
+		const int c = c_, D = D_, H = H_;
+		const size_t T = T_;
+		std::vector<float> ghw(HK * c), ghb(1), gsc(1);
+		paRead(ghw_, ghw.data(), ghw.size());
+		paRead(ghbias_, ghb.data(), 1);
+		paRead(gscale_, gsc.data(), 1);
+		out[lo_.total - 1] += gsc[0];
+		for (int k = 0; k < HK; k++)
+			for (int j = 0; j < c; j++) out[lo_.head + j * HK + k] += ghw[k * c + j];
+		out[lo_.head + HK * c] += ghb[0];
+		// The readback buffer is host-visible and uncached: copy it once, then read the copy.
+		const size_t outFloats = static_cast<size_t>(cap_) * (T * c + static_cast<size_t>(NL) * 4 * c);
+		outH_.resize(outFloats);
+		std::memcpy(outH_.data(), ioOutMap_, outFloats * sizeof(float));
+		const float* outF = outH_.data();
+		for (int l = 0; l < NL; l++) {
+			const LayerRefs& L = L_[l];
+			const auto& o = lo_.l[l];
+			const int K = KERNEL[l];
+			std::vector<float> gwf(K * c * c), gl1(c * c), gl1b(c);
+			paRead(L.gwf, gwf.data(), gwf.size());
+			paRead(L.gl1, gl1.data(), gl1.size());
+			paRead(L.gl1b, gl1b.data(), c);
+			for (int i = 0; i < c; i++)
+				for (int j = 0; j < c; j++) {
+					for (int k = 0; k < K; k++)
+						out[o.conv + static_cast<size_t>(i * c + j) * K + k] += gwf[(k * c + j) * c + i];
+					out[o.l1 + i * c + j] += gl1[j * c + i];
+				}
+			for (int i = 0; i < c; i++) out[o.l1b + i] += gl1b[i];
+		}
+		for (uint32_t e = 0; e < n; e++) {
+			const float* dxs = outF + outDxs(e) / sizeof(float);
+			// input gain: grad rech[j] = sum_t dx0[t][j] * in[t]
+			for (int j = 0; j < c; j++) {
+				float g = 0.f;
+				for (size_t t = 0; t < T; t++) g += dxs[t * c + j] * audioH_[e * T + t];
+				out[lo_.rech + j] += g;
+			}
+			const Ctl& k = ctl_[e];
+			std::vector<float> dcond(D, 0.f);
+			for (int l = 0; l < NL; l++) {
+				const float* dg = outF + outPart(e, l, 0) / sizeof(float);
+				const float* db = outF + outPart(e, l, 1) / sizeof(float);
+				const float* gmix = outF + outPart(e, l, 2) / sizeof(float);
+				const float* gbias = outF + outPart(e, l, 3) / sizeof(float);
+				const auto& o = lo_.l[l];
+				for (int i = 0; i < c; i++) {
+					out[o.mix + i] += gmix[i];
+					out[o.convb + i] += gbias[i];
+				}
+				for (int r = 0; r < 2 * c; r++) {
+					const float d = r < c ? dg[r] * k.gfac[l][r] : db[r - c] * k.bfac[l][r - c];
+					out[o.filmb + r] += d;
+					const size_t row = o.film + static_cast<size_t>(r) * D;
+					for (int p = 0; p < D; p++) out[row + p] += d * k.cond[p];
+					if (H)
+						for (int p = 0; p < D; p++) dcond[p] += d * hostW_[row + p];
+				}
+			}
+			if (H) encoderGrad(out, dcond, k);
+		}
+	}
+
+	// knob encoder backward for one example, as encoderGrad() in tier_interleaved.inc
+	void encoderGrad(float* out, const std::vector<float>& dcond, const Ctl& k) {
+		const int P = P_, H = H_;
+		std::vector<float> d2(H), d1(H, 0.f);
+		for (int r = 0; r < H; r++) d2[r] = dcond[P + r] * (1.f - k.cond[P + r] * k.cond[P + r]);
+		for (int r = 0; r < H; r++) {
+			out[lo_.enc2b + r] += d2[r];
+			for (int q = 0; q < H; q++) {
+				out[lo_.enc2 + static_cast<size_t>(r) * H + q] += d2[r] * siluF(k.hidden[q]);
+				d1[q] += d2[r] * hostW_[lo_.enc2 + static_cast<size_t>(r) * H + q];
+			}
+		}
+		for (int q = 0; q < H; q++) {
+			const float s = sigmoidF(k.hidden[q]);
+			const float d = d1[q] * s * (1.f + k.hidden[q] * (1.f - s));
+			out[lo_.enc1b + q] += d;
+			for (int p = 0; p < P; p++) out[lo_.enc1 + static_cast<size_t>(q) * P + p] += d * k.cond[p];
+		}
+	}
+};
+
+} // namespace
+
+bool available() {
+	try {
+		shared();
+		return true;
+	} catch (...) {
+		return false;
+	}
+}
+
+std::unique_ptr<Tier> makeGpuTier(const Layout& lo, size_t T, size_t capacity) {
+	if (!available()) throw std::runtime_error("no Vulkan compute device (set PNAM_GPU_SHADERS to the shader folder)");
+	return std::make_unique<GpuTier>(lo, T, capacity);
+}
+
+} // namespace pnam::gpu

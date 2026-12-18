@@ -1,0 +1,29 @@
+#version 450
+// Fused mixin forward for B examples (group y = example): out = resid + conv1x1(a) + bias, i.e. the 1x1 convolution
+// of mixin_residual.comp's input with its residual add in one kernel. Same weights layout as conv_fwd.comp (K = 1).
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 0) readonly buffer X     { float x[];     }; // [n][C] per example (a)
+layout(std430, binding = 1) readonly buffer W     { float w[];     }; // [1][C][C]
+layout(std430, binding = 2) readonly buffer Bias  { float bias[];  }; // [C]
+layout(std430, binding = 3) readonly buffer Resid { float resid[]; }; // [n][C] per example (x_i)
+layout(std430, binding = 4) writeonly buffer Out  { float out_[];  }; // [n][C] per example (x_{i+1})
+
+layout(push_constant) uniform P {
+    uint n;
+    uint C;
+    uint as;
+} p;
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    uint total = p.n * p.C;
+    if (idx >= total) return;
+    uint base = gl_WorkGroupID.y * p.as;
+    uint t = idx / p.C;
+    uint i = idx % p.C;
+    float acc = resid[base + idx] + bias[i];
+    uint xrow = base + t * p.C;
+    for (uint j = 0; j < p.C; j++) acc += w[j * p.C + i] * x[xrow + j];
+    out_[base + idx] = acc;
+}

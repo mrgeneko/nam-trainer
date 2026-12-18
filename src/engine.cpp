@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: MIT
 #include "engine.h"
+#include "profile.h"
 
 #include <algorithm>
 
 #if defined(__x86_64__) || defined(_M_X64)
 #include <pmmintrin.h>
 #include <xmmintrin.h>
+#endif
+#ifdef PNAM_WITH_GPU
+#include "gpu_tier.h"
 #endif
 
 namespace pnam {
@@ -22,8 +26,19 @@ void flushDenormals() {
 #endif
 }
 
-Engine::Engine(std::vector<Layout> tiers, int threads)
-    : lo_(std::move(tiers)), go_(std::max(1, threads) + 1), done_(std::max(1, threads) + 1) {
+namespace {
+std::unique_ptr<Tier> makeEngineTier(bool gpu, const Layout& lo, size_t T, size_t capacity = 1) {
+	if (!gpu) return makeTier(lo, T);
+#ifdef PNAM_WITH_GPU
+	return pnam::gpu::makeGpuTier(lo, T, capacity);
+#else
+	throw std::runtime_error("--device vulkan: this build has no Vulkan tier (configure with -DPNAM_GPU=ON)");
+#endif
+}
+} // namespace
+
+Engine::Engine(std::vector<Layout> tiers, int threads, bool gpu)
+    : lo_(std::move(tiers)), gpu_(gpu), go_(std::max(1, threads) + 1), done_(std::max(1, threads) + 1) {
 	for (int i = 0; i < std::max(1, threads); i++) workers_.push_back(std::make_unique<Worker>());
 	for (auto& w : workers_) w->thread = std::thread([this, p = w.get()] { loop(*p); });
 }
@@ -65,9 +80,18 @@ void Engine::parallel(long count, std::function<void(Worker&, long)> job) {
 	}
 }
 
+Tier& Engine::batchTier(int i, long T, long B) {
+	auto& slot = batchTiers_[{i, T}];
+	if (!slot.tier || slot.cap < B) {
+		slot.tier = makeEngineTier(gpu_, lo_[i], static_cast<size_t>(T), static_cast<size_t>(B));
+		slot.cap = B;
+	}
+	return *slot.tier;
+}
+
 Tier& Engine::tier(Worker& wk, int i, long T) {
 	auto& slot = wk.tiers[{i, T}];
-	if (!slot) slot = makeTier(lo_[i], static_cast<size_t>(T));
+	if (!slot) slot = makeEngineTier(gpu_, lo_[i], static_cast<size_t>(T));
 	return *slot;
 }
 
@@ -85,9 +109,32 @@ static double meanEnergy(const std::vector<Target>& t) {
 
 double Engine::step(const std::vector<std::vector<float>>& w, const Batch& b, const LossConfig& cfg,
                     std::vector<std::vector<float>>& grad, const std::vector<char>& frozen) {
+	prof::Scope profStep(&prof::phaseNs[prof::STEP]);
 	const auto targets = prepare(b, cfg);
 	const double me = meanEnergy(targets);
 	const int NT = static_cast<int>(lo_.size()), P = lo_[0].P;
+	if (gpu_ && std::none_of(frozen.begin(), frozen.end(), [](char f) { return f != 0; })) {
+		// GPU: one batched call per tier, so the whole minibatch shares each kernel launch
+		grad.resize(NT);
+		std::vector<double> loss(static_cast<size_t>(NT) * b.B, 0);
+		LossWork& lw = workers_[0]->loss;
+		const long N = b.lead + b.T;
+		for (int i = NT - 1; i >= 0; i--) { // widest tier first, as below
+			grad[i].assign(lo_[i].total, 0.f);
+			batchTier(i, N, b.B).stepBatch(b.B, w[i].data(), b.audio.data(), b.knobs.data(), P,
+			                               [&](long e, const float* y, float* dy) {
+				                               std::fill(dy, dy + b.lead, 0.f);
+				                               const double l = lw.eval(cfg, y + b.lead, b.T, targets[e], me, b.B,
+				                                                        dy + b.lead);
+				                               loss[static_cast<size_t>(i) * b.B + e] = l;
+				                               return l;
+			                               },
+			                               grad[i].data());
+		}
+		double total = 0;
+		for (double l : loss) total += l;
+		return total;
+	}
 	std::vector<std::vector<float>> g(static_cast<size_t>(NT) * b.B);
 	std::vector<double> loss(static_cast<size_t>(NT) * b.B, 0);
 	parallel(static_cast<long>(NT) * b.B, [&](Worker& wk, long task) {

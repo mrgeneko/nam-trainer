@@ -1,0 +1,12 @@
+#version 450
+// First-layer input: x0[t][j] = rech[j] * in[t]   (tier_interleaved.inc runForward)
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer In   { float inp[];  }; // [T]
+layout(std430, binding = 1) readonly buffer Rech { float rech[]; }; // [C]
+layout(std430, binding = 2) writeonly buffer Out { float x0[];   }; // [T][C]
+layout(push_constant) uniform P { uint T; uint C; } p;
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= p.T * p.C) return;
+    x0[idx] = rech[idx % p.C] * inp[idx / p.C];
+}

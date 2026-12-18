@@ -1,0 +1,42 @@
+#version 450
+// ESR term with pre-emphasis, one workgroup per example (LossWork::eval, ESR branch):
+//   d_j = (y[j+s] - c*y[j]) - pre[j],  j < T-s,  s = skip (1 when pre-emphasis is on, else 0)
+//   num = sum_j d_j^2
+//   grad[k] = g2*d_{k-s} (k >= s) - c*g2*d_k (k < T-s),  g2 = 2 / (den * B)
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer Y    { float y[];    }; // [B][T]
+layout(std430, binding = 1) readonly buffer Pre  { float pre[];  }; // [B][T-s]
+layout(std430, binding = 2) readonly buffer Den  { float den[];  }; // [B]
+layout(std430, binding = 3) writeonly buffer Num { float num[];  }; // [B]
+layout(std430, binding = 4) writeonly buffer Grad { float grad[]; }; // [B][T]
+layout(push_constant) uniform P { uint T; uint B; uint s; float c; } p;
+shared float red[256];
+
+float dOf(uint b, uint j) {
+    return (y[b * p.T + j + p.s] - p.c * y[b * p.T + j]) - pre[b * (p.T - p.s) + j];
+}
+
+void main() {
+    uint b = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    if (b >= p.B) return;
+    float acc = 0.0;
+    for (uint j = tid; j + p.s < p.T; j += 256) {
+        float d = dOf(b, j);
+        acc += d * d;
+    }
+    red[tid] = acc;
+    barrier();
+    for (uint r = 128; r > 0; r >>= 1) {
+        if (tid < r) red[tid] += red[tid + r];
+        barrier();
+    }
+    if (tid == 0) num[b] = red[0];
+    float g2 = 2.0 / (den[b] * float(p.B));
+    for (uint k = tid; k < p.T; k += 256) {
+        float v = 0.0;
+        if (k >= p.s) v += g2 * dOf(b, k - p.s);
+        if (k + p.s < p.T) v -= p.c * g2 * dOf(b, k);
+        grad[b * p.T + k] = v;
+    }
+}

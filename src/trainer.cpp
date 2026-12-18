@@ -15,6 +15,7 @@
 #include <thread>
 
 #include "checkpoint.h"
+#include "profile.h"
 #include "dataset.h"
 #include "engine.h"
 #include "export.h"
@@ -184,7 +185,10 @@ struct Run {
 					continue; // the step is dropped and its loss is not counted
 				}
 			}
-			adam.step(model, grad, layouts, frozen);
+			{
+				prof::Scope profAdam(&prof::phaseNs[prof::ADAM]);
+				adam.step(model, grad, layouts, frozen);
+			}
 			total += l;
 			window += l;
 			if ((step + 1) % 10 == 0) {
@@ -429,8 +433,9 @@ int train(Options options) {
 	for (int i = 0; i < nt; i++)
 		if (run.frozen[i]) std::fprintf(stderr, "  Frozen tier: %s (not trained)\n", run.labels[i].c_str());
 	const long threads = opt.threads ? opt.threads : std::max(1u, std::thread::hardware_concurrency());
-	run.engine = std::make_unique<Engine>(run.layouts, static_cast<int>(threads));
-	std::fprintf(stderr, "Device: cpu, %ld threads\n", threads);
+	const bool gpu = opt.device == "vulkan";
+	run.engine = std::make_unique<Engine>(run.layouts, static_cast<int>(threads), gpu);
+	std::fprintf(stderr, "Device: %s, %ld threads\n", gpu ? "vulkan" : "cpu", threads);
 
 	run.adam.init(run.layouts);
 	run.adam.initialLr[0] = opt.lr;

@@ -1,0 +1,12 @@
+#version 450
+// Residual add into the next layer's input (tier_interleaved.inc fwdLayer): out[k] = a[k] + b[k]
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer A   { float a[];   };
+layout(std430, binding = 1) readonly buffer B   { float b[];   };
+layout(std430, binding = 2) writeonly buffer O  { float o[];   };
+layout(push_constant) uniform P { uint count; } p;
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= p.count) return;
+    o[idx] = a[idx] + b[idx];
+}

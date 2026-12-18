@@ -1,0 +1,34 @@
+#version 450
+// FiLM forward (tier_interleaved.inc filmAct, scalar path), one invocation per (t, c):
+//   h = hpre + mix[c]*in[t];  hpre = h
+//   v = h*gamma[c] + beta[c];  if AB>0: v = AB*tanh(v/AB)
+//   a = leaky(v, 0.01);       sk += a
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 0) readonly buffer In    { float inp[];  }; // [n]   layer input audio
+layout(std430, binding = 1) buffer Hpre           { float hpre[]; }; // [n][C] in: conv output, out: h
+layout(std430, binding = 2) readonly buffer Gm    { float gm[];   }; // [C]
+layout(std430, binding = 3) readonly buffer Bt    { float bt[];   }; // [C]
+layout(std430, binding = 4) readonly buffer Mix   { float mix[];  }; // [C]
+layout(std430, binding = 5) writeonly buffer A    { float a[];    }; // [n][C]
+layout(std430, binding = 6) buffer Sk            { float sk[];   }; // [n][C] skip accumulator
+
+layout(push_constant) uniform P {
+    uint n;
+    uint C;
+    float ab;
+} p;
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= p.n * p.C) return;
+    uint t = idx / p.C;
+    uint c = idx % p.C;
+    float h = hpre[idx] + mix[c] * inp[t];
+    hpre[idx] = h;
+    float v = h * gm[c] + bt[c];
+    if (p.ab > 0.0) v = p.ab * tanh(v / p.ab);
+    v = v < 0.0 ? 0.01 * v : v;
+    a[idx] = v;
+    sk[idx] += v;
+}

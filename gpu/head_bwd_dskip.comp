@@ -1,0 +1,21 @@
+#version 450
+// Skip head backward, gradient into the skip accumulator. The CPU scatters
+//   dskip[(t+k)*C+c] += hw[k*C+c] * dyS[t],   dyS = dy * headScale
+// Here it is written as a gather per output element u: dskip[u*C+c] = sum_k hw[k*C+c] * dyS[u-k] (u-k in [0,T)).
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer Dy    { float dy[];    }; // [T] grad wrt yOut
+layout(std430, binding = 1) readonly buffer Hw    { float hw[];    }; // [HK][C]
+layout(std430, binding = 2) writeonly buffer Dsk  { float dskip[]; }; // [(T+HK-1)][C]
+layout(push_constant) uniform P { uint T; uint C; uint HK; float hbias; float headScale; } p;
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    uint rows = p.T + p.HK - 1;
+    if (idx >= rows * p.C) return;
+    uint u = idx / p.C;
+    uint c = idx % p.C;
+    float acc = 0.0;
+    for (uint k = 0; k < p.HK; k++) {
+        if (u >= k && u - k < p.T) acc += hw[k * p.C + c] * dy[u - k] * p.headScale;
+    }
+    dskip[idx] = acc;
+}

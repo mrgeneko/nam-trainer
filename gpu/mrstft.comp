@@ -1,0 +1,136 @@
+#version 450
+// Multi-resolution STFT frame, one workgroup per (example, frame). Mirrors LossWork::prepare (mode 0: magnitudes)
+// and LossWork::eval (mode 1: L1 on magnitudes, backward through the STFT). Radix-2 complex FFT in shared memory.
+//   Frame: reflect-padded signal (pad H = N/2 each side), periodic Hann window w[n] = 0.5 - 0.5 cos(2 pi n / N).
+//   Mode 0: mag[k] = sqrt(max(|X_k|^2, 1e-8)), k = 0..H.
+//   Mode 1: l1[f] = sum_k |mag_k - tmag_k|; the spectral gradient is inverted (unnormalised, as pffft BACKWARD)
+//           and windowed into frame_out[f][n].
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer Y     { float y[];        }; // [B][T]
+layout(std430, binding = 1) readonly buffer TMag  { float tmag[];     }; // [B][F][H+1]  (mode 1)
+layout(std430, binding = 2) writeonly buffer Mag  { float mag[];      }; // [B][F][H+1]  (mode 0)
+layout(std430, binding = 3) writeonly buffer FOut { float frameOut[]; }; // [B][F][N]    (mode 1)
+layout(std430, binding = 4) writeonly buffer L1   { float l1[];       }; // [B][F]       (mode 1)
+
+layout(push_constant) uniform P {
+    uint T;
+    uint B;
+    uint F;
+    uint N;
+    uint HOP;
+    uint H;
+    uint mode;
+    uint logN;
+    float wgt;
+} p;
+
+const float PI2 = 6.283185307179586;
+const float EPS = 1e-8;
+shared float xr[2048];
+shared float xi[2048];
+shared float red[256];
+
+void fft(uint tid) {
+    // bit-reversal permutation (each pair swapped by the thread owning the smaller index)
+    for (uint i = tid; i < p.N; i += 256) {
+        uint j = bitfieldReverse(i) >> (32 - p.logN);
+        if (j > i) {
+            float tr = xr[i]; xr[i] = xr[j]; xr[j] = tr;
+            float ti = xi[i]; xi[i] = xi[j]; xi[j] = ti;
+        }
+    }
+    barrier();
+    for (uint s = 1; s <= p.logN; s++) {
+        uint hf = 1u << (s - 1);
+        uint m = 1u << s;
+        for (uint bi = tid; bi < p.N / 2; bi += 256) {
+            uint grp = bi / hf;
+            uint j = bi % hf;
+            uint i1 = grp * m + j;
+            uint i2 = i1 + hf;
+            float ang = -PI2 * float(j) / float(m);
+            float wr = cos(ang), wi = sin(ang);
+            float tr = wr * xr[i2] - wi * xi[i2];
+            float ti = wr * xi[i2] + wi * xr[i2];
+            xr[i2] = xr[i1] - tr;
+            xi[i2] = xi[i1] - ti;
+            xr[i1] = xr[i1] + tr;
+            xi[i1] = xi[i1] + ti;
+        }
+        barrier();
+    }
+}
+
+void main() {
+    uint id = gl_WorkGroupID.x;
+    uint b = id / p.F;
+    uint f = id % p.F;
+    uint tid = gl_LocalInvocationID.x;
+    uint H = p.H, N = p.N, T = p.T;
+
+    // windowed frame from the reflect-padded signal
+    for (uint n = tid; n < N; n += 256) {
+        uint pos = f * p.HOP + n;
+        uint src;
+        if (pos < H) src = H - pos;
+        else if (pos >= H + T) src = T - 2 - (pos - H - T);
+        else src = pos - H;
+        float w = 0.5 - 0.5 * cos(PI2 * float(n) / float(N));
+        xr[n] = y[b * T + src] * w;
+        xi[n] = 0.0;
+    }
+    barrier();
+    fft(tid);
+
+    if (p.mode == 0) {
+        for (uint k = tid; k <= H; k += 256) {
+            float pw = xr[k] * xr[k] + xi[k] * xi[k];
+            mag[(b * p.F + f) * (H + 1) + k] = sqrt(max(pw, EPS));
+        }
+        return;
+    }
+
+    // mode 1: coefficients on the spectrum, following LossWork::eval. Bins 0 and H are real and whole;
+    // interior bins carry 0.5 * wgt * sign(d) / m. Written as the conjugate of the Hermitian inverse input.
+    float acc = 0.0;
+    for (uint k = tid; k <= H; k += 256) {
+        float re = xr[k], im = xi[k];
+        float tm = tmag[(b * p.F + f) * (H + 1) + k];
+        float zr, zi;
+        if (k == 0 || k == H) {
+            float pw = re * re;
+            float m = sqrt(max(pw, EPS));
+            float d = m - tm;
+            acc += abs(d);
+            float sg = float(d > 0.0) - float(d < 0.0);
+            zr = pw >= EPS ? p.wgt * sg * re / m : 0.0;
+            zi = 0.0;
+        } else {
+            float pw = re * re + im * im;
+            float m = sqrt(max(pw, EPS));
+            float d = m - tm;
+            acc += abs(d);
+            float sg = float(d > 0.0) - float(d < 0.0);
+            float s = pw >= EPS ? 0.5 * p.wgt * sg / m : 0.0;
+            zr = s * re;
+            zi = s * im;
+        }
+        // conj of the Hermitian extension: bin k gets conj(Z_k), bin N-k gets Z_k
+        xr[k] = zr; xi[k] = -zi;
+        if (k != 0 && k != H) { xr[N - k] = zr; xi[N - k] = zi; }
+    }
+    red[tid] = acc;
+    barrier();
+    for (uint r = 128; r > 0; r >>= 1) {
+        if (tid < r) red[tid] += red[tid + r];
+        barrier();
+    }
+    if (tid == 0) l1[b * p.F + f] = red[0];
+    barrier();
+    fft(tid); // real part of FFT(conj Z) is the unnormalised inverse
+    for (uint n = tid; n < N; n += 256) {
+        float w = 0.5 - 0.5 * cos(PI2 * float(n) / float(N));
+        frameOut[(b * p.F + f) * N + n] = xr[n] * w;
+    }
+}

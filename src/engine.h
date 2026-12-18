@@ -35,7 +35,7 @@ struct EvalResult {
 
 class Engine {
 public:
-	Engine(std::vector<Layout> tiers, int threads);
+	Engine(std::vector<Layout> tiers, int threads, bool gpu = false); // gpu: Vulkan tiers (build with PNAM_GPU=ON)
 	~Engine();
 	int threads() const { return static_cast<int>(workers_.size()); }
 	const std::vector<Layout>& layouts() const { return lo_; }
@@ -57,6 +57,13 @@ private:
 		std::thread thread;
 	};
 	std::vector<Layout> lo_;
+	bool gpu_ = false;
+	// GPU batch tiers, one per (tier, length), with room for the largest batch seen so far
+	struct BatchSlot {
+		std::unique_ptr<Tier> tier;
+		long cap = 0;
+	};
+	std::map<std::pair<int, long>, BatchSlot> batchTiers_;
 	std::vector<std::unique_ptr<Worker>> workers_;
 	std::barrier<> go_, done_;
 	std::function<void(Worker&, long)> job_;
@@ -69,6 +76,7 @@ private:
 	void parallel(long count, std::function<void(Worker&, long)> job);
 	void loop(Worker& wk);
 	Tier& tier(Worker& wk, int i, long T);
+	Tier& batchTier(int i, long T, long B);
 	std::vector<Target> prepare(const Batch& b, const LossConfig& cfg);
 };
 
