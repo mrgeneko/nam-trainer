@@ -1,0 +1,28 @@
+#version 450
+// Moves each example's per-layer FiLM gain and bias from the upload buffer into the activation arena:
+//   ctl[(e*L + l)*2C + i]     -> gm of layer l, example e, channel i   (at e*as + gmOff + l*ls + i)
+//   ctl[(e*L + l)*2C + C + i] -> bt of layer l, example e, channel i   (at e*as + btOff + l*ls + i)
+// One dispatch instead of 2*L copies per example.
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 0) readonly buffer Ctl { float ctl[]; };
+layout(std430, binding = 1) buffer Aa { float aa[]; }; // bound at the arena start
+
+layout(push_constant) uniform P {
+    uint total; // n * L * 2C
+    uint C;
+    uint L;
+    uint as;    // per-example stride (floats)
+    uint gmOff; // floats from the arena start to layer 0's gm of example 0
+    uint btOff;
+    uint ls;    // stride between layers' gm (and bt), floats
+} p;
+
+void main() {
+    const uint idx = gl_GlobalInvocationID.x;
+    if (idx >= p.total) return;
+    const uint i = idx % (2u * p.C), el = idx / (2u * p.C);
+    const uint l = el % p.L, e = el / p.L;
+    const uint off = (i < p.C ? p.gmOff + i : p.btOff + i - p.C);
+    aa[e * p.as + off + l * p.ls] = ctl[idx];
+}
