@@ -704,8 +704,8 @@ private:
 	// sums into ws, then reduce() adds the chunks into g.
 	void wgradPart(Batch& b, Bind d, Bind x, uint32_t xShift, const Arena& ws, uint32_t dil, uint32_t K, uint32_t n) {
 		const uint32_t T = T_, c = c_, chunksPerEx = (T + WT_CHUNK - 1) / WT_CHUNK;
-		// tap blocks of at most 3 taps, output-channel blocks of 8, input channels in pairs; combos = pairs * blocks
-		const uint32_t KBn = (K + 2) / 3, KB = (K + KBn - 1) / KBn, combos = ((c + 1) / 2) * ((c + 7) / 8) * KBn;
+		// tap blocks of at most 6 taps, output-channel blocks of 8; combos = c * channel blocks * tap blocks
+		const uint32_t KBn = (K + 5) / 6, KB = (K + KBn - 1) / KBn, combos = c * ((c + 7) / 8) * KBn;
 		const uint32_t NCw = std::min<uint32_t>(combos, 64);
 		b.dispatchAsync(wp_->wgradTile, {d, x, {ws.buf.b, 0}}, {T, dil, K, c, as_, chunksPerEx, KB, NCw, xShift}, nWChunks(n),
 		                (combos + NCw - 1) / NCw);
