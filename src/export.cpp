@@ -115,12 +115,9 @@ Json exportNam(Engine& engine, const std::vector<std::vector<float>>& weights, c
 		for (int l = 0; l < NL; l++) films.push(Json("layer_" + std::to_string(l)));
 		Json par = Json::object();
 		const int H = layouts[i].H;
-		const Layout& lay = layouts[i];
-		const bool filmBound = lay.gammaBound != 0 || lay.betaBound > 0;
-		const bool bound = filmBound || lay.actBound > 0;
-		// Same type string and schema as param_train.py: schema 4 carries either FiLM bounds or the activation bound.
-		par.set("type", std::string("film") + (H ? "+cond" : "") + (bound ? "+bound" : ""));
-		par.set("schema_version", bound ? 4 : (H ? 3 : 1));
+		// Same type string and schema as param_train.py: 3 with the knob encoder, 1 without.
+		par.set("type", std::string("film") + (H ? "+cond" : ""));
+		par.set("schema_version", H ? 3 : 1);
 		par.set("condition_size", P).set("head_mode", "skip");
 		par.set("film_layers", films).set("parameters", paramDefs);
 		if (H) {
@@ -129,12 +126,6 @@ Json exportNam(Engine& engine, const std::vector<std::vector<float>>& weights, c
 			enc.set("output", "concat").set("cond_size", P + H);
 			par.set("cond_encoder", enc);
 		}
-		if (filmBound) {
-			Json fb = Json::object();
-			fb.set("gamma", static_cast<double>(lay.gammaBound)).set("beta", static_cast<double>(lay.betaBound));
-			par.set("film_bound", fb);
-		}
-		if (lay.actBound > 0) par.set("activation_bound", static_cast<double>(lay.actBound));
 		Json cfg = Json::object();
 		cfg.set("layers", layouts[i].C).set("head_scale", Json(headScale)).set("parametric", par);
 
@@ -221,21 +212,17 @@ NamModel readNam(const std::string& path) {
 				throw std::runtime_error(path + ": only a depth-2 cond_encoder is supported");
 		}
 		const int schema = static_cast<int>(par.at("schema_version").asNumber());
-		const Json* fb = par.find("film_bound");
-		const Json* ab = par.find("activation_bound");
-		const bool bound = fb || ab;
-		const std::string wantType = std::string("film") + (enc ? "+cond" : "") + (bound ? "+bound" : "");
-		const int wantSchema = bound ? 4 : (enc ? 3 : 1);
+		if (schema == 4 || par.find("film_bound") || par.find("activation_bound"))
+			throw std::runtime_error(path + ": a schema 4 model (FiLM or activation bounds); the bounds were removed "
+			                                "(2026-12-13), and its weights compute something else without them");
+		const std::string wantType = std::string("film") + (enc ? "+cond" : "");
+		const int wantSchema = enc ? 3 : 1;
 		if (schema != wantSchema || par.at("head_mode").asString() != "skip" || par.at("type").asString() != wantType)
-			throw std::runtime_error(path + ": only FiLM skip-head models (schema 1, 3 with cond_encoder, or 4 with "
-			                                "bounds) are supported");
+			throw std::runtime_error(path + ": only FiLM skip-head models (schema 1, or 3 with cond_encoder) are "
+			                                "supported");
 		const int C = static_cast<int>(cfg.at("layers").asNumber());
 		const int P = static_cast<int>(par.at("condition_size").asNumber());
-		const float gB = fb && fb->find("gamma") ? static_cast<float>(fb->at("gamma").asNumber()) : 0.f;
-		const float bB = fb && fb->find("beta") ? static_cast<float>(fb->at("beta").asNumber()) : 0.f;
-		const float aB = ab ? static_cast<float>(ab->asNumber()) : 0.f;
-		if (bB < 0 || aB < 0) throw std::runtime_error(path + ": beta and activation bounds must be >= 0");
-		const Layout lo(C, P, H, gB, bB, aB);
+		const Layout lo(C, P, H);
 		std::vector<float> w;
 		for (const auto& v : model.at("weights").items) w.push_back(static_cast<float>(v.asNumber()));
 		if (w.size() != lo.total) throw std::runtime_error(path + ": wrong weight count");

@@ -21,15 +21,11 @@ int historyLength();
 struct Layout {
 	int C = 0, P = 0; // channels, knob count
 	int H = 0, D = 0; // --cond-hidden units (0 = none) and the width FiLM sees, P + H
-	// Soft bounds (export schema 4); they carry no weights. gammaBound G: 0 = off, G > 0 keeps gamma inside
-	// (1-G, 1+G) with 1 + G*tanh((raw-1)/G), G < 0 is the positive-only sigmoid form. betaBound B > 0: B*tanh(raw/B).
-	// actBound S > 0: the pre-activation after FiLM becomes S*tanh(h/S). Same formulas as param_train.py.
-	float gammaBound = 0, betaBound = 0, actBound = 0;
 	size_t enc1 = 0, enc1b = 0, enc2 = 0, enc2b = 0; // knob encoder: two Linears, first in the export order
 	size_t rech = 0, head = 0, total = 0;
 	struct Layer { size_t conv = 0, convb = 0, mix = 0, l1 = 0, l1b = 0, film = 0, filmb = 0; } l[NL];
 	Layout() = default;
-	Layout(int channels, int numParams, int condHidden = 0, float gammaBound = 0, float betaBound = 0, float actBound = 0);
+	Layout(int channels, int numParams, int condHidden = 0);
 	// [offset, size) of each tensor, export order
 	std::vector<std::pair<size_t, size_t>> tensors() const;
 	// true for FiLM and encoder weights and biases (the boosted learning-rate group)

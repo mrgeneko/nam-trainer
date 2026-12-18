@@ -11,7 +11,6 @@ template <int C, bool PADDED> class TierImpl final : public Tier {
 		// weights in kernel layout: wf[k][j][i], wt[k][i][j] (tap order reversed); gradients in wf layout
 		std::vector<float> wf, wt, gwf, l1f, l1t, gl1, x, hpre, dh;
 		float mix[C]{}, gmix[C]{}, bias[C]{}, gbias[C]{}, l1b[C]{}, gl1b[C]{}, gamma[C]{}, beta[C]{}, dg[C]{}, db[C]{};
-		float gfac[C]{}, bfac[C]{}; // d(bounded gamma)/d(raw), d(bounded beta)/d(raw)
 	};
 
 public:
@@ -49,7 +48,6 @@ public:
 		for (auto& L : L_)
 			for (int i = 0; i < C; i++) {
 				L.mix[i] = L.bias[i] = L.l1b[i] = L.gamma[i] = L.beta[i] = 0;
-				L.gfac[i] = L.bfac[i] = 1.f;
 			}
 	}
 
@@ -158,8 +156,8 @@ private:
 			for (int r = 0; r < 2 * c; r++) {
 				float v = W[lo.l[l].filmb + r];
 				for (int p = 0; p < D; p++) v += W[lo.l[l].film + static_cast<size_t>(r) * D + p] * cond[p];
-				if (r < c) boundGamma(lo.gammaBound, v, L.gamma[r], L.gfac[r]);
-				else boundBeta(lo.betaBound, v, L.beta[r - c], L.bfac[r - c]);
+				if (r < c) L.gamma[r] = v;
+				else L.beta[r - c] = v;
 			}
 		}
 	}
@@ -188,7 +186,7 @@ private:
 	void filmAct(const float* gm, const float* bt, const float* mix, const float* in_, float* hpre, float* a,
 	             float* sk, long n) const {
 		for (int c = 0; c < C; c++) {
-			const float g = gm[c], b = bt[c], m = mix[c], AB = lo.actBound;
+			const float g = gm[c], b = bt[c], m = mix[c];
 			float* __restrict hp = hpre + c * T;
 			float* __restrict ap = a + c * CHs;
 			float* __restrict sp = sk + c * Sk;
@@ -197,7 +195,6 @@ private:
 				const float h = hp[t] + m * ip[t];
 				hp[t] = h;
 				float v = h * g + b;
-				if (AB > 0.f) v = AB * std::tanh(v / AB); // activation bound, before the LeakyReLU
 				v = v < 0.f ? SLOPE * v : v;
 				ap[t] = v;
 				sp[t] += v;
@@ -209,7 +206,7 @@ private:
 	void filmBack(const float* gm, const float* da_, long das, const float* a, const float* hpre, const float* in_,
 	              float* dh, long dhs, float* dg, float* db, float* gmix, float* gbias, long n) const {
 		for (int c = 0; c < C; c++) {
-			const float g = gm[c], AB = lo.actBound;
+			const float g = gm[c];
 			const float* __restrict dp = da_ + c * das;
 			const float* __restrict ap = a + c * CHs;
 			const float* __restrict hp = hpre + c * T;
@@ -217,11 +214,7 @@ private:
 			float* __restrict o = dh + c * dhs;
 			float sg = 0, sb = 0, sm = 0;
 			for (long t = 0; t < n; t++) {
-				float v = ap[t] < 0.f ? SLOPE * dp[t] : dp[t];
-				if (AB > 0.f) { // the saved output is leaky(S*tanh(z/S)); undo the leak to get tanh(z/S)*S
-					const float q = (ap[t] < 0.f ? ap[t] / SLOPE : ap[t]) / AB;
-					v *= 1.f - q * q;
-				}
+				const float v = ap[t] < 0.f ? SLOPE * dp[t] : dp[t];
 				sg += v * hp[t];
 				sb += v;
 				const float d = v * g;
@@ -237,12 +230,11 @@ private:
 
 	void reAct(const float* gm, const float* bt, const float* hpre, float* a, long n) const {
 		for (int c = 0; c < C; c++) {
-			const float g = gm[c], b = bt[c], AB = lo.actBound;
+			const float g = gm[c], b = bt[c];
 			const float* __restrict hp = hpre + c * T;
 			float* __restrict ap = a + c * CHs;
 			for (long t = 0; t < n; t++) {
-				float v = hp[t] * g + b;
-				if (AB > 0.f) v = AB * std::tanh(v / AB);
+				const float v = hp[t] * g + b;
 				ap[t] = v < 0.f ? SLOPE * v : v;
 			}
 		}
@@ -393,7 +385,7 @@ private:
 				out[o.l1b + i] += L.gl1b[i];
 			}
 			for (int r = 0; r < 2 * c; r++) {
-				const float d = r < c ? L.dg[r] * L.gfac[r] : L.db[r - c] * L.bfac[r - c];
+				const float d = r < c ? L.dg[r] : L.db[r - c];
 				out[o.filmb + r] += d;
 				const size_t row = o.film + static_cast<size_t>(r) * D;
 				for (int p = 0; p < D; p++) out[row + p] += d * cond[p];

@@ -34,9 +34,8 @@ int historyLength() {
 	return n;
 }
 
-Layout::Layout(int channels, int numParams, int condHidden, float gammaB, float betaB, float actB)
-    : C(channels), P(numParams), H(numParams > 0 ? condHidden : 0), D(numParams + H), gammaBound(gammaB),
-      betaBound(betaB), actBound(actB) {
+Layout::Layout(int channels, int numParams, int condHidden)
+    : C(channels), P(numParams), H(numParams > 0 ? condHidden : 0), D(numParams + H) {
 	size_t o = 0;
 	auto take = [&](size_t n) { size_t r = o; o += n; return r; };
 	if (H) {
@@ -105,35 +104,6 @@ namespace {
 
 constexpr long CHUNK = 1024;
 constexpr float SLOPE = 0.01f;
-
-// FiLM soft bounds, as in param_train.py FiLM.gamma_beta. Each returns the bounded value and its derivative with
-// respect to the raw Linear output (the factor the weight gradients need). A bound of 0 is the identity.
-inline void boundGamma(float G, float raw, float& g, float& d) {
-	if (G > 0.f) {
-		const float t = std::tanh((raw - 1.f) / G);
-		g = 1.f + G * t;
-		d = 1.f - t * t;
-	} else if (G < 0.f) { // positive-only: (1+a) * sigmoid((1+a)/a * (raw-1) - log a), a = |G|
-		const float a = -G;
-		const float s = 1.f / (1.f + std::exp(-((1.f + a) / a * (raw - 1.f) - std::log(a))));
-		g = (1.f + a) * s;
-		d = (1.f + a) * (1.f + a) / a * s * (1.f - s);
-	} else {
-		g = raw;
-		d = 1.f;
-	}
-}
-
-inline void boundBeta(float B, float raw, float& b, float& d) {
-	if (B > 0.f) {
-		const float t = std::tanh(raw / B);
-		b = B * t;
-		d = 1.f - t * t;
-	} else {
-		b = raw;
-		d = 1.f;
-	}
-}
 
 #if PNAM_PLANAR
 #include "tier_planar.inc"

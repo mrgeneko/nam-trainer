@@ -279,9 +279,6 @@ struct Run {
 		c.numParams = ds->numParams();
 		c.widths = opt.widths;
 		c.condHidden = static_cast<int>(opt.condHidden);
-		c.gammaBound = opt.gammaBound;
-		c.betaBound = opt.betaBound;
-		c.actBound = opt.actBound;
 		c.model = model;
 		if (opt.spectralNorm)
 			for (const auto& s : spectral) c.spectral.push_back(s.uv);
@@ -393,8 +390,7 @@ int train(Options options) {
 		if (std::find(ds.paramNames.begin(), ds.paramNames.end(), name) == ds.paramNames.end())
 			throw std::runtime_error("--knob-boost: unknown knob '" + name + "'");
 	for (int w : opt.widths)
-		run.layouts.emplace_back(w, ds.numParams(), static_cast<int>(opt.condHidden), static_cast<float>(opt.gammaBound),
-		                         static_cast<float>(opt.betaBound), static_cast<float>(opt.actBound));
+		run.layouts.emplace_back(w, ds.numParams(), static_cast<int>(opt.condHidden));
 	// torch draws the narrowest tier, then the widest, then the middle ones
 	std::vector<int> order = {0};
 	if (nt > 1) order.push_back(full);
@@ -458,9 +454,6 @@ int train(Options options) {
 		Checkpoint c = loadCheckpoint(opt.resume);
 		if (c.numParams != ds.numParams() || c.widths != opt.widths || c.condHidden != opt.condHidden)
 			throw std::runtime_error("checkpoint does not fit this model (widths or knob count differ)");
-		// Resume continues a run exactly, and the bounds change what the weights compute: refuse a different set.
-		if (c.gammaBound != opt.gammaBound || c.betaBound != opt.betaBound || c.actBound != opt.actBound)
-			throw std::runtime_error("checkpoint was trained with different --gamma-bound/--beta-bound/--act-bound");
 		if (const std::string why = chainMismatch(c.captureChain, run.captureChain); !why.empty())
 			throw std::runtime_error("capture-chain mismatch between checkpoint and dataset: " + why);
 		if (c.sched.openEnded != openEnded)

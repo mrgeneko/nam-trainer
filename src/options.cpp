@@ -127,9 +127,6 @@ Options parseOptions(const std::vector<std::string>& args) {
 	lng("--static-delay", o.staticDelay);
 	dbl("--head-scale", o.headScale);
 	dbl("--lr-gamma", o.lrGamma);
-	dbl("--gamma-bound", o.gammaBound);
-	dbl("--beta-bound", o.betaBound);
-	dbl("--act-bound", o.actBound);
 	str("--init-from", o.initFrom);
 	valued["--freeze-tiers"] = [&o](const std::string& v) { o.freezeTiers = split(v); };
 	valued["--knob-boost"] = [&o](const std::string& v) {
@@ -181,6 +178,9 @@ Options parseOptions(const std::vector<std::string>& args) {
 			}
 		}
 		seen.insert(name);
+		if (name == "--gamma-bound" || name == "--beta-bound" || name == "--act-bound")
+			throw std::runtime_error(name + " was removed (2026-12-13, as in param_train.py): the FiLM and activation "
+			                                "bounds showed no effect on ESR or the strict gate, and export schema 4 is gone");
 		if (UNSUPPORTED.count(name))
 			throw std::runtime_error(name + " is a param_train.py option that this trainer does not implement "
 			                                "(see README.md)");
@@ -213,9 +213,6 @@ Options parseOptions(const std::vector<std::string>& args) {
 		if (o.condHidden < 0) o.condHidden = 0; // static has no knobs, so the encoder is always off
 		require(o.condHidden == 0 && !o.spectralNorm && o.knobBoost.empty(),
 		        "--static has no knobs: --cond-hidden, --spectral-norm and --knob-boost do not apply");
-		// the static export folds FiLM into a plain WaveNet, which has no place for a bound
-		require(o.gammaBound == 0 && o.betaBound == 0 && o.actBound == 0,
-		        "--static writes a standard NAM file: --gamma-bound, --beta-bound and --act-bound do not apply");
 	} else {
 		require(o.staticDelay == 0, "--static-delay needs --static");
 	}
@@ -236,9 +233,6 @@ Options parseOptions(const std::vector<std::string>& args) {
 	require(o.threads >= 0, "--threads must be >= 0");
 	require(o.headScale >= 0 && o.lrGamma >= 0 && o.lrGamma <= 1, "--head-scale must be >= 0 and --lr-gamma in [0, 1]");
 	require(o.condHidden >= -1 && o.condHidden <= 1024, "--cond-hidden must be -1 (auto), 0 (off) or 1..1024");
-	// gamma < 0 is param_train.py's positive-only form; a bound of 0 is off. Beta and the activation bound are
-	// off at 0, and param_train.py ignores a negative value of them silently, which would hide a typo here.
-	require(o.betaBound >= 0 && o.actBound >= 0, "--beta-bound and --act-bound must be >= 0 (0 = off)");
 	require(o.initFrom.empty() || o.resume.empty(),
 	        "--init-from and --resume are mutually exclusive: one starts a new run from old weights, the other continues one");
 	const auto labels = o.tierLabels();
@@ -278,7 +272,7 @@ Json Options::toJson() const {
 	for (const auto& k : knobBoost) boost += (boost.empty() ? "" : ",") + k.first + "=" + std::to_string(k.second);
 	j.set("seed", seed).set("clip_norm", clipNorm).set("widths", w);
 	j.set("head_scale", headScale).set("lr_gamma", lrGamma).set("static", staticMode).set("static_delay", staticDelay);
-	j.set("gamma_bound", gammaBound).set("beta_bound", betaBound).set("act_bound", actBound).set("cond_hidden", condHidden).set("per_tier_clip", perTierClip).set("skip_nonfinite_grad", skipNonfiniteGrad).set("spectral_norm", spectralNorm);
+	j.set("cond_hidden", condHidden).set("per_tier_clip", perTierClip).set("skip_nonfinite_grad", skipNonfiniteGrad).set("spectral_norm", spectralNorm);
 	j.set("rollback_factor", rollbackFactor).set("rollback_lr_scale", rollbackLrScale).set("rollback_every", rollbackEvery);
 	j.set("rollback_patience", rollbackPatience).set("rollback_lr_recover", rollbackLrRecover);
 	j.set("max_rollbacks", maxRollbacks).set("knob_boost", boost).set("init_from", initFrom).set("freeze_tiers", f);
@@ -299,7 +293,6 @@ std::string usageText() {
 	       "  --[no-]mmap  --modeled-by NAME\n"
 	       "  --widths LIST (8; each 1..32)  --cond-hidden N (auto: 8 for 3+ knobs, else 0)  --spectral-norm  --init-from CKPT  --freeze-tiers LIST\n"
 	       "  --knob-boost NAME=mult,...  --per-tier-clip  --skip-nonfinite-grad\n"
-	       "  --gamma-bound G (0=off; G<0 positive-only)  --beta-bound B (0)  --act-bound S (0)   soft bounds, export schema 4\n"
 	       "  --rollback-factor (0=off) --rollback-lr-scale (0.5) --rollback-every (25) --rollback-patience (1)\n"
 	       "  --rollback-lr-recover (0)  --max-rollbacks (5)  --skip-param-sensitivity  --skip-per-combo-esr\n"
 	       "  --device cpu|auto|vulkan (vulkan: build with -DPNAM_GPU=ON)  --amp off  (only these values)\n"

@@ -16,7 +16,6 @@ layout(std430, binding = 6) buffer Sk            { float sk[];   }; // [n][C] sk
 layout(push_constant) uniform P {
     uint n;
     uint C;
-    float ab;
 } p;
 
 void main() {
@@ -27,7 +26,6 @@ void main() {
     float h = hpre[idx] + mix[c] * inp[t];
     hpre[idx] = h;
     float v = h * gm[c] + bt[c];
-    if (p.ab > 0.0) v = p.ab * tanh(v / p.ab);
     v = v < 0.0 ? 0.01 * v : v;
     a[idx] = v;
     sk[idx] += v;

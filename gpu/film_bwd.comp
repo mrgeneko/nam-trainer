@@ -19,7 +19,6 @@ layout(std430, binding = 9) buffer Gbias          { float gbias[]; }; // [C]
 layout(push_constant) uniform P {
     uint n;
     uint C;
-    float ab;
 } p;
 
 shared float sG[256], sB[256], sM[256], sO[256];
@@ -33,10 +32,6 @@ void main() {
         uint idx = t * p.C + c;
         float av = a[idx];
         float v = da[idx] * (av < 0.0 ? 0.01 : 1.0);
-        if (p.ab > 0.0) {
-            float q = (av < 0.0 ? av / 0.01 : av) / p.ab;
-            v *= 1.0 - q * q;
-        }
         pg += v * hpre[idx];
         pb += v;
         float d = v * gc;

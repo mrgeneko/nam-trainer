@@ -17,7 +17,6 @@ struct Checkpoint {
 	int numParams = 0;
 	std::vector<int> widths;
 	int condHidden = 0;
-	double gammaBound = 0, betaBound = 0, actBound = 0; // soft bounds the run trained with (absent in old files = 0)
 	Weights model;
 	Weights spectral; // per tier u/v of a spectral-norm run; empty vectors (or none) otherwise
 	AdamW opt;
