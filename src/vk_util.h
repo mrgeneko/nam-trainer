@@ -30,12 +30,16 @@ struct Ctx {
 	VkDescriptorPool dpool{};
 	VkPhysicalDeviceMemoryProperties mem{};
 	VkDeviceSize storageAlign = 256; // minStorageBufferOffsetAlignment of the device (at most 256 by the specification)
+	VkPhysicalDevice phys{};
+	bool budgetExt = false; // VK_EXT_memory_budget is enabled
+	mutable VkDeviceSize devUsed = 0; // bytes of device-local memory allocated by this program (makeBufUsage)
 	std::vector<VkCommandBuffer> spare;
 };
 
 struct Buf {
 	VkBuffer b{};
 	VkDeviceMemory m{};
+	VkDeviceSize devBytes = 0; // device-local bytes this buffer holds (released by destroy)
 };
 
 struct Pipe {
@@ -105,6 +109,15 @@ inline void init(Ctx& c) {
 		if (v >= 1 && v <= 256 && (v & (v - 1)) == 0) c.storageAlign = std::max<VkDeviceSize>(c.storageAlign, v);
 	}
 	vkGetPhysicalDeviceMemoryProperties(phys, &c.mem);
+	c.phys = phys;
+	{ // the memory budget of the heaps (what other programs and the desktop leave free), when the driver reports it
+		uint32_t ne = 0;
+		vkEnumerateDeviceExtensionProperties(phys, nullptr, &ne, nullptr);
+		std::vector<VkExtensionProperties> exts(ne);
+		vkEnumerateDeviceExtensionProperties(phys, nullptr, &ne, exts.data());
+		for (const VkExtensionProperties& e : exts)
+			if (std::strcmp(e.extensionName, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME) == 0) c.budgetExt = true;
+	}
 	uint32_t nq = 0;
 	vkGetPhysicalDeviceQueueFamilyProperties(phys, &nq, nullptr);
 	std::vector<VkQueueFamilyProperties> qfs(nq);
@@ -121,6 +134,11 @@ inline void init(Ctx& c) {
 	qci.queueCount = 1;
 	qci.pQueuePriorities = &prio;
 	VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
+	const char* budgetName = VK_EXT_MEMORY_BUDGET_EXTENSION_NAME;
+	if (c.budgetExt) {
+		dci.enabledExtensionCount = 1;
+		dci.ppEnabledExtensionNames = &budgetName;
+	}
 	dci.queueCreateInfoCount = 1;
 	dci.pQueueCreateInfos = &qci;
 	VK(vkCreateDevice(phys, &dci, nullptr, &c.dev));
@@ -170,6 +188,29 @@ inline Buf makeBufUsage(const Ctx& c, size_t bytes, VkBufferUsageFlags usage, bo
 	if (type == UINT32_MAX) {
 		std::fprintf(stderr, "no suitable memory type\n");
 		std::exit(2);
+	}
+	if (c.mem.memoryTypes[type].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) {
+		// the driver would place a buffer that does not fit in the device's memory in system memory (a step then takes
+		// ten times as long) or fail inside the allocation: stop here, with the sizes
+		const uint32_t hi = c.mem.memoryTypes[type].heapIndex;
+		VkDeviceSize heap = c.mem.memoryHeaps[hi].size;
+		if (c.budgetExt) {
+			VkPhysicalDeviceMemoryBudgetPropertiesEXT bud{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
+			VkPhysicalDeviceMemoryProperties2 mp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2};
+			mp.pNext = &bud;
+			vkGetPhysicalDeviceMemoryProperties2(c.phys, &mp);
+			// the budget is what this program may use in total: at most the heap, less what others hold
+			if (bud.heapBudget[hi] > 0 && bud.heapBudget[hi] < heap) heap = bud.heapBudget[hi];
+		}
+		if (c.devUsed + req.size > heap) {
+			std::fprintf(stderr,
+			             "Vulkan: not enough device memory: this batch needs more than %llu MiB and the device has %llu MiB available. "
+			             "Use a smaller --batch-size or --crop-len, or --device cpu.\n",
+			             static_cast<unsigned long long>((c.devUsed + req.size) >> 20), static_cast<unsigned long long>(heap >> 20));
+			std::exit(2);
+		}
+		c.devUsed += req.size;
+		out.devBytes = req.size;
 	}
 	VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
 	ai.allocationSize = req.size;
@@ -249,6 +290,7 @@ inline void download(const Ctx& c, const Buf& b, float* dst, size_t count) {
 inline void destroy(const Ctx& c, Buf& b) {
 	vkDestroyBuffer(c.dev, b.b, nullptr);
 	vkFreeMemory(c.dev, b.m, nullptr);
+	c.devUsed -= b.devBytes;
 }
 
 // spec: when given, the values of specialization constants 0 .. nspec-1 (32-bit uints)
