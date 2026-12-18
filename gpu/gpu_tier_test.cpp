@@ -33,7 +33,6 @@ int main() {
 	const Cfg cfgs[] = {
 	    {"plain  C=8 P=8 H=8", Layout(8, 8, 8)},
 	    {"no-enc C=8 P=8 H=0", Layout(8, 8, 0)},
-	    {"bounds C=8 P=8 H=8", Layout(8, 8, 8, 0.2f, 2.f, 3.f)},
 	    {"wide  C=16 P=8 H=16", Layout(16, 8, 16)},
 	};
 	int failures = 0;

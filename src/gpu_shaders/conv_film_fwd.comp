@@ -1,7 +1,7 @@
 #version 450
 // Fused layer forward for B examples (group y = example): the dilated causal convolution (as conv_fwd.comp), then
 // the FiLM epilogue (as film_fwd.comp) on the same element:
-//   hpre = conv + mix*in;  a = leaky(bound(hpre*gm + bt));  sk += a
+//   hpre = conv + mix*in;  a = leaky(hpre*gm + bt);  sk += a
 // Saves the separate FiLM dispatch and one read and write of hpre per layer.
 layout(local_size_x = 64) in;
 
@@ -22,7 +22,6 @@ layout(push_constant) uniform P {
     uint K;
     uint C;
     uint as;
-    float ab;
 } p;
 
 void main() {
@@ -43,7 +42,6 @@ void main() {
     float h = acc + mix[i] * inp[base + t];
     hpre[base + idx] = h;
     float v = h * gm[base + i] + bt[base + i];
-    if (p.ab > 0.0) v = p.ab * tanh(v / p.ab);
     v = v < 0.0 ? 0.01 * v : v;
     a[base + idx] = v;
     sk[base + idx] += v;

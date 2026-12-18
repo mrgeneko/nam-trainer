@@ -248,11 +248,7 @@ ks = torch.from_numpy(k[:2]).double()
 meta['features'] = {}
 cases = {'cond': dict(widths=[4, 8], cond_hidden=6), 'widths': dict(widths=[3, 5, 8]),
          'wide': dict(widths=[1, 12, 20]), 'spectral': dict(widths=[4, 8], spectral_norm=True),
-         'spectralcond': dict(widths=[2, 8], spectral_norm=True, cond_hidden=3),
-         # soft bounds (export schema 4). Small bounds so the tanh/sigmoid regions are actually exercised at init.
-         'bound': dict(widths=[4, 8], gamma_bound=0.5, beta_bound=0.3, act_bound=0.6),
-         'posgamma': dict(widths=[3, 8], cond_hidden=3, gamma_bound=-1.0, act_bound=0.8),
-         'actonly': dict(widths=[4, 8], act_bound=0.4)}
+         'spectralcond': dict(widths=[2, 8], spectral_norm=True, cond_hidden=3)}
 for name, kw in cases.items():
     torch.set_default_dtype(torch.float32)
     torch.manual_seed(42)
@@ -275,9 +271,7 @@ for name, kw in cases.items():
         f32(f'feat_{name}_output_w{w}', pred.detach()[:, 0].numpy())
         f32(f'feat_{name}_grad_w{w}', flat(m, True))
     meta['features'][name] = {'widths': kw['widths'], 'H': kw.get('cond_hidden', 0),
-                              'spectral': kw.get('spectral_norm', False), 'loss': per, 'next_draw': next_draw,
-                              'gamma_bound': kw.get('gamma_bound', 0.0), 'beta_bound': kw.get('beta_bound', 0.0),
-                              'act_bound': kw.get('act_bound', 0.0)}
+                              'spectral': kw.get('spectral_norm', False), 'loss': per, 'next_draw': next_draw}
 torch.set_default_dtype(torch.float32)
 pt._HANN_CACHE.clear()
 
@@ -289,15 +283,6 @@ nam = model.export_nam(ds.config, {'version': '0.7.0'}, sample_rate=48000, input
 for sm in nam['config']['submodels']:
     sm['model'].pop('weights')
 meta['export_cond'] = nam
-# export_nam with every bound, and with the activation bound alone (schema 4 either way)
-for key, kw in (('export_bound', dict(cond_hidden=6, gamma_bound=4.0, beta_bound=20.0, act_bound=16.0)),
-                ('export_actonly', dict(act_bound=16.0))):
-    torch.manual_seed(42)
-    model = pt.SlimmableParametricA2(2, widths=[4, 8], **kw)
-    nam = model.export_nam(ds.config, {'version': '0.7.0'}, sample_rate=48000, input_audio=ds.inp)
-    for sm in nam['config']['submodels']:
-        sm['model'].pop('weights')
-    meta[key] = nam
 
 # --- end-of-run reports, on initial weights
 import soundfile as sf

@@ -539,15 +539,8 @@ static void testOptions() {
 		check(threw, "refuses " + extra[0] + (extra.size() > 1 ? " " + extra[1] : ""), 0, 0);
 	};
 	for (const char* o : {"--lora-rank", "--output-limit", "--no-such-option", "--batch", "--spectral-norm=1"}) refuses({o});
-	// the soft bounds (schema 4) are implemented; --beta-bound and --act-bound only make sense at >= 0
-	refuses({"--beta-bound", "-1"});
-	refuses({"--act-bound", "-0.5"});
-	refuses({"--gamma-bound", "nan"});
-	const Options bo = parseOptions({"--dataset", "d", "-o", "m", "--gamma-bound", "-4", "--beta-bound", "20", "--act-bound", "16"});
-	check(bo.gammaBound == -4 && bo.betaBound == 20 && bo.actBound == 16, "bound options parsed (negative gamma allowed)", 0, 0);
-	const Options b0 = parseOptions({"--dataset", "d", "-o", "m"});
-	check(b0.gammaBound == 0 && b0.betaBound == 0 && b0.actBound == 0, "bounds default to off", 0, 0);
-	for (const char* o : {"--gamma-bound", "--beta-bound", "--act-bound"}) refuses({o, "4", "--static"});
+	// the FiLM and activation bounds were removed (2026-12-13, as in param_train.py)
+	for (const char* o : {"--gamma-bound", "--beta-bound", "--act-bound"}) refuses({o, "4"});
 	refuses({"--widths", "3,40"});
 	refuses({"--widths", "0"});
 	refuses({"--freeze-tiers", "lite,full"});
@@ -603,11 +596,7 @@ static void testRuns() {
 
 static std::vector<Layout> featureLayouts(const Json& c, int P) {
 	std::vector<Layout> lo;
-	// bounds are absent from fixtures made before schema 4 support
-	auto num = [&](const char* k) { const Json* j = c.find(k); return j ? (float)j->asNumber() : 0.f; };
-	for (const auto& w : c.at("widths").items)
-		lo.emplace_back((int)w.asNumber(), P, (int)c.at("H").asNumber(), num("gamma_bound"), num("beta_bound"),
-		                num("act_bound"));
+	for (const auto& w : c.at("widths").items) lo.emplace_back((int)w.asNumber(), P, (int)c.at("H").asNumber());
 	return lo;
 }
 
@@ -676,21 +665,23 @@ static void testFeatures() {
 	const NamModel m = readNam(work + "/c.param.nam");
 	check(m.weights == w && m.layouts[0].H == 6, "cond_encoder weights round-trip exactly through the file", 0, 0);
 
-	// schema 4: the bounds with and without the encoder, same fields as param_train writes; they read back exactly
-	struct BoundCase { const char* key; int H; float g, b, a; };
-	for (const BoundCase& bc : {BoundCase{"export_bound", 6, 4.f, 20.f, 16.f}, BoundCase{"export_actonly", 0, 0.f, 0.f, 16.f}}) {
-		const std::vector<Layout> lb = {Layout(4, 2, bc.H, bc.g, bc.b, bc.a), Layout(8, 2, bc.H, bc.g, bc.b, bc.a)};
-		TorchRng r2(42);
-		std::vector<std::vector<float>> wb;
-		for (const auto& l : lb) wb.push_back(initWeights(l, r2));
-		Engine eb(lb, 4);
-		const Json gotb = exportNam(eb, wb, ds.config, ds.input);
-		compareJson(gotb, reference().at(bc.key), std::string("export_nam (") + bc.key + ")");
-		writeFileAtomic(work + "/b.param.nam", gotb.dump());
-		const NamModel mb = readNam(work + "/b.param.nam");
-		bool same = mb.weights == wb && mb.layouts.size() == 2;
-		for (const auto& l : mb.layouts) same = same && l.gammaBound == bc.g && l.betaBound == bc.b && l.actBound == bc.a && l.H == bc.H;
-		check(same, std::string(bc.key) + ": weights and bounds round-trip exactly through the file", 0, 0);
+	// schema 4 (FiLM or activation bounds) was removed: such a file is refused, not read without its bounds
+	const std::string text = got.dump();
+	for (const auto& [from, to] : {std::pair<std::string, std::string>{"\"schema_version\":3", "\"schema_version\":4"},
+	                               {"\"schema_version\":3", "\"schema_version\":3,\"activation_bound\":16"}}) {
+		std::string t = text;
+		int hits = 0; // one parametric block per width
+		for (size_t at = t.find(from); at != std::string::npos; at = t.find(from, at + to.size()), hits++)
+			t.replace(at, from.size(), to);
+		check(hits == 2, "schema marker found in both submodels of the export", 0, 0);
+		writeFileAtomic(work + "/b.param.nam", t);
+		bool threw = false;
+		try {
+			readNam(work + "/b.param.nam");
+		} catch (const std::exception&) {
+			threw = true;
+		}
+		check(threw, "refuses a bounded (schema 4) file: " + to, 0, 0);
 	}
 }
 

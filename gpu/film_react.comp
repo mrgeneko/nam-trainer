@@ -11,7 +11,6 @@ layout(std430, binding = 3) writeonly buffer A   { float a[];    }; // [n][C]
 layout(push_constant) uniform P {
     uint n;
     uint C;
-    float ab;
 } p;
 
 void main() {
@@ -19,6 +18,5 @@ void main() {
     if (idx >= p.n * p.C) return;
     uint c = idx % p.C;
     float v = hpre[idx] * gm[c] + bt[c];
-    if (p.ab > 0.0) v = p.ab * tanh(v / p.ab);
     a[idx] = v < 0.0 ? 0.01 * v : v;
 }

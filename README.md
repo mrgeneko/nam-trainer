@@ -97,7 +97,6 @@ channel width.
 ### Optional features
 
 As in param_train.py: `--widths` (default 8; any list of widths from 1 to 32), `--cond-hidden`, `--spectral-norm`,
-`--gamma-bound`, `--beta-bound`, `--act-bound` (soft bounds, below),
 `--knob-boost`, `--per-tier-clip`, `--skip-nonfinite-grad`, the `--rollback-*` options with `--max-rollbacks`,
 `--init-from` (a `.ckpt` of this program) and `--freeze-tiers`.
 
@@ -133,18 +132,12 @@ windows as `param_train.py --device cpu`. In one 15-step run on a real dataset (
 `metrics.csv` losses and ESRs agreed with param_train to within about 0.1 %. Training is chaotic, so loss curves track closely at first and drift apart
 over many steps; equal final quality can only be judged from full runs.
 
-## Soft bounds (export schema 4)
+## Soft bounds: removed
 
-`--gamma-bound G`, `--beta-bound B` and `--act-bound S` bound the FiLM scale and shift and the pre-activation, with
-the formulas of param_train.py: `gamma = 1 + G*tanh((raw-1)/G)` (G < 0 is its positive-only sigmoid form),
-`beta = B*tanh(raw/B)`, and `h = S*tanh(h/S)` after FiLM, before the LeakyReLU. 0 turns each off. Any bound makes the
-export schema 4 (`type` gets `+bound`; `film_bound` and `activation_bound` are written as param_train does), and a
-checkpoint records them: `--resume` with different bounds is refused, `--init-from` allows them.
-
-The bounds are checked against PyTorch (output, loss and gradients, both kernel layouts) and the files against the
-NeuralAmpModelerCore schema 4 reader. The activation bound runs the scalar tanh path and costs about 7% per step at
-width 4; the FiLM bounds cost nothing measurable. `--static` refuses all three: a standard NAM
-file cannot carry them.
+The FiLM and activation bounds (`--gamma-bound`, `--beta-bound`, `--act-bound`, export schema 4) were removed on
+2026-12-13, as in param_train.py: tested against unbounded runs, they showed no detectable effect on ESR or the
+strict gate. The options now stop with that reason. Schema 4 files and checkpoints of a run that used a bound are
+refused rather than read without the bound, since their weights compute something else without it.
 
 ## Not implemented
 

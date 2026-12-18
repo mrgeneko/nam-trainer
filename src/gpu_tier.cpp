@@ -194,31 +194,6 @@ private:
 // ---- host-side control math: the same formulas as tier_interleaved.inc and model.cpp ----
 float sigmoidF(float x) { return 1.f / (1.f + std::exp(-x)); }
 float siluF(float x) { return x * sigmoidF(x); }
-void boundGamma(float G, float raw, float& g, float& d) {
-	if (G > 0.f) {
-		const float t = std::tanh((raw - 1.f) / G);
-		g = 1.f + G * t;
-		d = 1.f - t * t;
-	} else if (G < 0.f) {
-		const float a = -G;
-		const float s = 1.f / (1.f + std::exp(-((1.f + a) / a * (raw - 1.f) - std::log(a))));
-		g = (1.f + a) * s;
-		d = (1.f + a) * (1.f + a) / a * s * (1.f - s);
-	} else {
-		g = raw;
-		d = 1.f;
-	}
-}
-void boundBeta(float B, float raw, float& b, float& d) {
-	if (B > 0.f) {
-		const float t = std::tanh(raw / B);
-		b = B * t;
-		d = 1.f - t * t;
-	} else {
-		b = raw;
-		d = 1.f;
-	}
-}
 
 class GpuTier final : public Tier {
 public:
@@ -264,7 +239,7 @@ private:
 	// per-example host state of the control path
 	struct Ctl {
 		std::vector<float> cond, hidden;
-		std::vector<float> gm[NL], bt[NL], gfac[NL], bfac[NL];
+		std::vector<float> gm[NL], bt[NL];
 	};
 
 	Layout lo_;
@@ -449,13 +424,11 @@ private:
 		for (int l = 0; l < NL; l++) {
 			k.gm[l].assign(c, 0.f);
 			k.bt[l].assign(c, 0.f);
-			k.gfac[l].assign(c, 1.f);
-			k.bfac[l].assign(c, 1.f);
 			for (int r = 0; r < 2 * c; r++) {
 				float v = w[lo_.l[l].filmb + r];
 				for (int p = 0; p < D; p++) v += w[lo_.l[l].film + static_cast<size_t>(r) * D + p] * k.cond[p];
-				if (r < c) boundGamma(lo_.gammaBound, v, k.gm[l][r], k.gfac[l][r]);
-				else boundBeta(lo_.betaBound, v, k.bt[l][r - c], k.bfac[l][r - c]);
+				if (r < c) k.gm[l][r] = v;
+				else k.bt[l][r - c] = v;
 			}
 		}
 	}
@@ -522,7 +495,7 @@ private:
 			           {bindOff(aa_, xv.off), bind(pa_, L.wf), bind(pa_, L.bias), bind(aa_, L.hpre), bind(aa_, inp_),
 			            bind(aa_, L.gm), bind(aa_, L.bt), bind(pa_, L.mix), bind(aa_, L.a),
 			            bindOff(aa_, sub(sk_, (HK - 1) * c, T * c).off)},
-			           {T, dil, K, c, as, FB(lo_.actBound)}, convGroups(), n);
+			           {T, dil, K, c, as}, convGroups(), n);
 			if (i < NL - 1) {
 				// mixin: x_{i+1} = x_i + conv1x1(a) + bias, in one kernel
 				const Ref xr = sub(L.x, padMax_ * c, T * c), xn = sub(L_[i + 1].x, padMax_ * c, T * c);
@@ -618,7 +591,7 @@ private:
 			b.dispatchAsync(shared().filmBwd,
 			                {daB, bind(aa_, L.a), bind(aa_, L.hpre), bind(aa_, inp_), bind(aa_, L.gm), bind(aa_, dh_),
 			                 bind(aa_, L.fdg), bind(aa_, L.fdb), bind(aa_, L.fgmix), bind(aa_, L.fgbias)},
-			                {T, c, FB(lo_.actBound), as}, c, n);
+			                {T, c, as}, c, n);
 			b.sync();
 			// conv: weight partials from dh and the saved input, and dx = conv^T(dh)
 			const Ref xv = sub(L.x, (padMax_ - pad) * c, (pad + T) * c);
@@ -699,7 +672,7 @@ private:
 					out[o.convb + i] += gbias[i];
 				}
 				for (int r = 0; r < 2 * c; r++) {
-					const float d = r < c ? dg[r] * k.gfac[l][r] : db[r - c] * k.bfac[l][r - c];
+					const float d = r < c ? dg[r] : db[r - c];
 					out[o.filmb + r] += d;
 					const size_t row = o.film + static_cast<size_t>(r) * D;
 					for (int p = 0; p < D; p++) out[row + p] += d * k.cond[p];

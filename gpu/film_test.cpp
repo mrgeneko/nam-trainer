@@ -1,6 +1,6 @@
 // Parity test: Vulkan FiLM forward, activation recompute, and backward against the CPU scalar path of
-// tier_interleaved.inc (filmAct, reAct, filmBack). The reference is a line-for-line transcription of that scalar code,
-// which is what every bound (AB > 0) case runs on the CPU; the unbounded vector path computes the same formulas.
+// tier_interleaved.inc (filmAct, reAct, filmBack). The reference is a line-for-line transcription of its scalar tail,
+// which computes the same formulas as the vector path.
 // Usage: film_test film_fwd.spv film_react.spv film_bwd.spv
 #include <cmath>
 #include <random>
@@ -13,7 +13,6 @@ constexpr float SLOPE = 0.01f;
 
 struct P3 {
 	uint32_t n, C;
-	float ab;
 };
 
 static vku::Buf F(const vku::Ctx& c, const std::vector<float>& v) {
@@ -52,7 +51,7 @@ int main(int argc, char** argv) {
 	std::uniform_real_distribution<float> U(-1.f, 1.f);
 	int failures = 0;
 	for (uint32_t n : {1u, 100u, 4096u}) {
-		for (float ab : {0.f, 3.f}) {
+		{
 			const size_t nc = static_cast<size_t>(n) * C;
 			std::vector<float> in(n), hpre0(nc), gm(C), bt(C), mix(C), sk0(nc), da(nc);
 			for (auto& v : in) v = U(rng);
@@ -62,7 +61,7 @@ int main(int argc, char** argv) {
 			for (auto& v : mix) v = U(rng);
 			for (auto& v : sk0) v = U(rng);
 			for (auto& v : da) v = U(rng);
-			const P3 pc{n, C, ab};
+			const P3 pc{n, C};
 
 			// ---- forward: CPU reference = filmAct scalar tail ----
 			std::vector<float> hpreR = hpre0, aR(nc), skR = sk0;
@@ -72,7 +71,6 @@ int main(int argc, char** argv) {
 					const float h = hpreR[k] + mix[cc] * in[t];
 					hpreR[k] = h;
 					float v = h * gm[cc] + bt[cc];
-					if (ab > 0.f) v = ab * std::tanh(v / ab);
 					v = v < 0.f ? SLOPE * v : v;
 					aR[k] = v;
 					skR[k] += v;
@@ -90,8 +88,7 @@ int main(int argc, char** argv) {
 			for (uint32_t t = 0; t < n; t++)
 				for (uint32_t cc = 0; cc < C; cc++) {
 					const size_t k = t * C + cc;
-					float v = hpreR[k] * gm[cc] + bt[cc];
-					if (ab > 0.f) v = ab * std::tanh(v / ab);
+					const float v = hpreR[k] * gm[cc] + bt[cc];
 					aRe[k] = v < 0.f ? SLOPE * v : v;
 				}
 			vku::Buf bha = F(c, hpreR), bra = vku::makeBuf(c, nc * 4);
@@ -103,11 +100,7 @@ int main(int argc, char** argv) {
 			for (uint32_t t = 0; t < n; t++)
 				for (uint32_t cc = 0; cc < C; cc++) {
 					const size_t k = t * C + cc;
-					float v = aR[k] < 0.f ? SLOPE * da[k] : da[k];
-					if (ab > 0.f) {
-						const float q = (aR[k] < 0.f ? aR[k] / SLOPE : aR[k]) / ab;
-						v *= 1.f - q * q;
-					}
+					const float v = aR[k] < 0.f ? SLOPE * da[k] : da[k];
 					dgR[cc] += v * hpreR[k]; // saved h
 					dbR[cc] += v;
 					const float d = v * gm[cc];
@@ -141,7 +134,7 @@ int main(int argc, char** argv) {
 			const bool ok = eF <= tol * std::fmax(1.0, mF) && eR <= tol * std::fmax(1.0, maxAbs(aRe)) &&
 			                eB <= tol * std::fmax(1.0, mB);
 			if (!ok) failures++;
-			std::printf("n=%5u AB=%.0f  fwd max|err|=%.2e  react=%.2e  bwd=%.2e  %s\n", n, ab, eF, eR, eB,
+			std::printf("n=%5u  fwd max|err|=%.2e  react=%.2e  bwd=%.2e  %s\n", n, eF, eR, eB,
 			            ok ? "OK" : "FAIL");
 
 			for (vku::Buf* b : {&bin, &bh, &bgm, &bbt, &bmx, &ba, &bsk, &bha, &bra, &bda, &bdh, &bdg, &bdb, &bgx, &bgo})
