@@ -36,6 +36,15 @@ struct StepJob {
 using MultiLossFn = std::function<void(const std::vector<const float*>& y, const std::vector<float*>& dy)>;
 void stepTogether(const std::vector<StepJob>& jobs, long B, const float* audio, const float* knobs, long P,
                   const MultiLossFn& loss);
+// The same step with the loss on the GPU: forward, loss and backward in one submission, no output readback or dy
+// upload. target: B examples of T samples (e * T); the tiers' outputs are the T samples after `lead` of each example
+// (tier length lead + T). Returns the loss summed over the tiers and examples, as the MultiLossFn path adds it.
+struct LossSpec {
+	bool mse = false;
+	float preEmph = 0.85f, floor = 0.05f, mrstftWeight = 0.1f; // as LossConfig
+};
+double stepTogetherGpuLoss(const std::vector<StepJob>& jobs, long B, const float* audio, const float* knobs, long P,
+                           long lead, long T, const float* target, const LossSpec& spec);
 struct ForwardJob {
 	Tier* tier;
 	const float* w;

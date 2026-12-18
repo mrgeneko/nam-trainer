@@ -1,0 +1,32 @@
+#version 450
+// The ESR denominators, one workgroup: each example's target energy from loss_energy.comp's sums, their mean over the
+// batch, den = max(energy, floor * mean + 1e-12), and the gradient factor g2 = 2 / (den * B) (MSE: 2 / (B * T)).
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) buffer Out { uint o[]; };
+layout(push_constant) uniform P {
+    uint B;
+    uint T;
+    uint gx;     // workgroups per example in loss_energy.comp
+    uint enOff;
+    uint denOff;
+    uint g2Off;
+    uint mse;
+    float floorv;
+} p;
+shared float en[64];
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    float e = 0.0;
+    if (tid < p.B)
+        for (uint k = 0u; k < p.gx; k++) e += uintBitsToFloat(o[p.enOff + tid * p.gx + k]);
+    en[tid] = e;
+    barrier();
+    float mean = 0.0;
+    for (uint k = 0u; k < p.B; k++) mean += en[k];
+    mean /= float(p.B);
+    if (tid < p.B) {
+        const float den = max(en[tid], p.floorv * mean + 1e-12);
+        o[p.denOff + tid] = floatBitsToUint(den);
+        o[p.g2Off + tid] = floatBitsToUint(p.mse != 0u ? 2.0 / (float(p.B) * float(p.T)) : 2.0 / (den * float(p.B)));
+    }
+}

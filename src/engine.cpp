@@ -3,6 +3,7 @@
 #include "profile.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <future>
 
 #if defined(__x86_64__) || defined(_M_X64)
@@ -152,7 +153,7 @@ double Engine::step(const std::vector<std::vector<float>>& w, const Batch& b, co
 		// GPU: every tier over the whole minibatch in one submission per pass, sharing each kernel launch and barrier.
 		// The loss targets are prepared on the worker threads while the GPU runs the forward pass (nothing else uses
 		// the workers until the loss, which waits for them).
-		auto prepared = std::async(std::launch::async, [&] { return prepare(b, cfg); });
+		std::future<std::vector<Target>> prepared;
 		std::vector<Target> targets;
 		double me = 0;
 		grad.resize(NT);
@@ -163,6 +164,12 @@ double Engine::step(const std::vector<std::vector<float>>& w, const Batch& b, co
 			grad[i].assign(lo_[i].total, 0.f);
 			jobs.push_back({&batchTier(i, N, b.B), w[i].data(), grad[i].data()});
 		}
+		if (b.B <= 64 && !std::getenv("PNAM_CPU_LOSS")) {
+			// the loss on the GPU too: forward, loss and backward in one submission (PNAM_CPU_LOSS=1: the CPU loss below)
+			const gpu::LossSpec spec{cfg.mse, cfg.preEmph, cfg.floor, cfg.mrstftWeight};
+			return gpu::stepTogetherGpuLoss(jobs, b.B, b.audio.data(), b.knobs.data(), P, b.lead, b.T, b.target.data(), spec);
+		}
+		prepared = std::async(std::launch::async, [&] { return prepare(b, cfg); });
 		gpu::stepTogether(jobs, b.B, b.audio.data(), b.knobs.data(), P,
 		                  [&](const std::vector<const float*>& y, const std::vector<float*>& dy) {
 			                  if (prepared.valid()) { // (the loss is called again if the step is redone in float32)

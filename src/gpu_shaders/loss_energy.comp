@@ -1,0 +1,32 @@
+#version 450
+// Per-workgroup sums of the squared pre-emphasised target (or of the target itself without pre-emphasis), the ESR
+// denominator's energy; loss_den.comp adds them up.
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer Arena { float ar[]; };
+layout(std430, binding = 1) buffer Out { uint o[]; };
+layout(push_constant) uniform P {
+    uint T;
+    uint as;
+    uint tOff;   // float offset in the arena of the target's first sample
+    uint pre;    // 1: pre-emphasis
+    float c;
+    uint enOff;  // word offset in o[] of the sums
+} p;
+shared float red[256];
+void main() {
+    const uint tid = gl_LocalInvocationID.x, u = gl_GlobalInvocationID.x, e = gl_WorkGroupID.y;
+    const uint skip = p.pre;
+    float v = 0.0;
+    if (u + skip < p.T) {
+        const uint b = p.tOff + e * p.as;
+        const float d = ar[b + u + skip] - (skip != 0u ? p.c * ar[b + u] : 0.0);
+        v = d * d;
+    }
+    red[tid] = v;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (tid < s) red[tid] += red[tid + s];
+        barrier();
+    }
+    if (tid == 0u) o[p.enOff + e * gl_NumWorkGroups.x + gl_WorkGroupID.x] = floatBitsToUint(red[0]);
+}

@@ -61,6 +61,7 @@ struct Shared {
 	vku::Ctx ctx;
 	std::mutex mu;
 	vku::Pipe ctlScatter, chunkReduce;
+	vku::Pipe lossStft, lossGrad, lossScale, lossEnergy, lossDen; // the loss on the GPU (stepTogetherGpuLoss)
 	std::mutex widthMu;
 	std::map<uint32_t, WidthPipes> byWidth; // key: C * 2 + half // node-based: references stay valid as widths are added
 };
@@ -83,6 +84,11 @@ Shared& shared() {
 		auto& c = sh->ctx;
 		sh->ctlScatter = vku::makePipe(c, shaderPath("ctl_scatter.spv").c_str(), 2, PUSH_BYTES);
 		sh->chunkReduce = vku::makePipe(c, shaderPath("chunk_reduce.spv").c_str(), 2, PUSH_BYTES);
+		sh->lossStft = vku::makePipe(c, shaderPath("loss_stft.spv").c_str(), 3, PUSH_BYTES);
+		sh->lossGrad = vku::makePipe(c, shaderPath("loss_grad.spv").c_str(), 3, PUSH_BYTES);
+		sh->lossScale = vku::makePipe(c, shaderPath("loss_scale.spv").c_str(), 2, PUSH_BYTES);
+		sh->lossEnergy = vku::makePipe(c, shaderPath("loss_energy.spv").c_str(), 2, PUSH_BYTES);
+		sh->lossDen = vku::makePipe(c, shaderPath("loss_den.spv").c_str(), 1, PUSH_BYTES);
 		return sh;
 	}();
 	return *s;
@@ -154,6 +160,7 @@ public:
 	}
 	// fills are not ordered against each other: call sync() after a group of them
 	void fill(const Arena& a, size_t byteOff, size_t bytes) { vkCmdFillBuffer(cb_, a.buf.b, byteOff, bytes, 0); }
+	void fillBuf(VkBuffer buf, size_t byteOff, size_t bytes) { vkCmdFillBuffer(cb_, buf, byteOff, bytes, 0); }
 	// copies are not ordered against the commands around them either: end their group with sync()
 	void copyAsync(VkBuffer src, VkBuffer dst, const std::vector<VkBufferCopy>& rc) {
 		if (rc.empty()) return;
@@ -344,6 +351,52 @@ public:
 		return true;
 	}
 	void forceFp32(bool f) { forceFp32_ = f; }
+
+	// ---- the loss on the GPU (after begin): the target goes up with the step; forward, loss and backward are then
+	// one submission (stepGroupsWithLoss), and lossResult() reads the loss and the loss scale back ----
+	void beginLoss(const gpu::LossSpec& s, const float* target, long lead, long T) {
+		if (n_ > 64) throw std::runtime_error("gpu tier: the GPU loss handles at most 64 examples");
+		if (static_cast<uint32_t>(lead + T) != T_) throw std::runtime_error("gpu tier: history + samples != the tier length");
+		lossMode_ = true;
+		ls_ = s;
+		lossLead_ = static_cast<uint32_t>(lead);
+		lossT_ = static_cast<uint32_t>(T);
+		std::memcpy(ioDyMap_, target, static_cast<size_t>(n_) * T * sizeof(float)); // ioDy_ is free: no dy is uploaded
+	}
+	Groups stepGroupsWithLoss() {
+		Groups g = forwardGroupsImpl();
+		Groups l = lossGroups();
+		Groups b = backwardGroupsImpl();
+		g.insert(g.end(), l.begin(), l.end());
+		g.insert(g.end(), b.begin(), b.end());
+		return g;
+	}
+	// this tier's loss (the examples' sum, as Engine::step adds them); also sets the gradient's unscaling
+	double lossResult() {
+		vku::invalidate(shared().ctx, ioLossOut_, 0);
+		const LossLayout L = lossLayout(lossT_);
+		const float* o = reinterpret_cast<const float*>(ioLossOutMap_);
+		invS_ = half_ ? 1.f / o[1] : 1.f;
+		const double B = n_, T = lossT_;
+		double total = 0;
+		for (uint32_t e = 0; e < n_; e++) {
+			double num = 0;
+			for (uint32_t w = 0; w < L.gx; w++) num += o[L.esrOff + e * L.gx + w];
+			total += ls_.mse ? num / (B * T) : num / o[L.denOff + e] / B;
+		}
+		if (ls_.mrstftWeight != 0.f) {
+			size_t off = L.stftOff;
+			for (int r = 0; r < 3; r++) {
+				const double H = (512u << r) / 2, wgt = static_cast<double>(ls_.mrstftWeight) / (3.0 * B * (H + 1) * L.F[r]);
+				double sum = 0;
+				for (size_t k = 0, nk = static_cast<size_t>(n_) * L.F[r]; k < nk; k++) sum += o[off + k]; // (e, frame) rows
+				total += sum * wgt;
+				off += static_cast<size_t>(cap_) * L.F[r];
+			}
+		}
+		return total;
+	}
+	void endLoss() { lossMode_ = false; }
 	Groups backwardGroups() { return backwardGroupsImpl(); }
 	void endBackward(float* grad) {
 		vku::invalidate(shared().ctx, ioOut_, 0);
@@ -388,6 +441,13 @@ private:
 	LayerRefs L_[NL];
 	Ref hw_, ghw_, ghbias_, gscale_, rech_, grech_;                             // parameter arena
 	Ref inp_, sk_, dskip_, yRaw_, yOut_d_, dyd_, dh_, dxs_;  // activation arena
+	Ref tgt_;                                                // the loss target (GPU loss)
+	// the loss on the GPU: frame gradients of the STFT terms, the sums and the loss scale (device), their readback
+	vku::Buf lossFg_, lossOut_, ioLossOut_;
+	char* ioLossOutMap_ = nullptr;
+	bool lossMode_ = false; // this step has its loss on the GPU: no dy upload, no output readback
+	gpu::LossSpec ls_{};
+	uint32_t lossLead_ = 0, lossT_ = 0;
 
 	// host copies
 	std::vector<float> hostW_, yOut_, dy_, outH_;
@@ -430,6 +490,7 @@ private:
 		dyd_ = alloc(aa_, T);
 		dh_ = alloc(aa_, (T + padMax_) * c);
 		dxs_ = alloc(aa_, T * c);
+		tgt_ = alloc(aa_, T);
 	}
 
 	void setMode(bool half) {
@@ -491,6 +552,15 @@ private:
 		ioDy_ = vku::makeBufUsage(c, cap_ * T * sizeof(float), hostUse, false);
 		ioCtl_ = vku::makeBufUsage(c, cap_ * NL * 2 * C * sizeof(float), hostUse | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, false);
 		ioOut_ = vku::makeBufReadback(c, outFloats() * sizeof(float), hostUse);
+		{
+			const LossLayout ll = lossLayout(T_);
+			lossFg_ = vku::makeBufUsage(c, ll.fgFloats * sizeof(float), devUse, true);
+			lossOut_ = vku::makeBufUsage(c, ll.words * sizeof(float), devUse, true);
+			ioLossOut_ = vku::makeBufReadback(c, ll.words * sizeof(float), hostUse);
+			void* lm = nullptr;
+			VK(vkMapMemory(c.dev, ioLossOut_.m, 0, VK_WHOLE_SIZE, 0, &lm));
+			ioLossOutMap_ = static_cast<char*>(lm);
+		}
 		void* m = nullptr;
 		VK(vkMapMemory(c.dev, paStage_.m, 0, paBytes_, 0, &m)); paStageMap_ = static_cast<char*>(m);
 		VK(vkMapMemory(c.dev, ioAudio_.m, 0, VK_WHOLE_SIZE, 0, &m)); ioAudioMap_ = static_cast<char*>(m);
@@ -645,6 +715,76 @@ private:
 		b.dispatchAsync(shared().chunkReduce, {{ws.buf.b, 0}, bind(pa_, g)}, {chunks, stride, off, 0, 1, 0}, W, 1);
 	}
 
+	// Layout of lossOut_ in 32-bit words: [0] largest |dy| bits, [1] the loss scale, then per example the ESR gradient
+	// factor, the ESR denominator, the target-energy sums, the squared-error sums, and the STFT frame sums
+	// (resolutions in sequence, each [cap][F]). Also the frame-gradient buffer's size.
+	struct LossLayout {
+		uint32_t gx, g2Off, denOff, enOff, esrOff, stftOff, F[3];
+		size_t words, fgFloats;
+	};
+	LossLayout lossLayout(uint32_t T) const {
+		LossLayout L{};
+		const uint32_t cap = cap_;
+		L.gx = (T + 255) / 256;
+		L.g2Off = 8;
+		L.denOff = L.g2Off + cap;
+		L.enOff = L.denOff + cap;
+		L.esrOff = L.enOff + cap * L.gx;
+		L.stftOff = L.esrOff + cap * L.gx;
+		size_t nF = 0;
+		for (int r = 0; r < 3; r++) {
+			L.F[r] = 1 + T / (128u << r);
+			nF += static_cast<size_t>(cap) * L.F[r];
+			L.fgFloats += static_cast<size_t>(cap) * L.F[r] * (512u << r);
+		}
+		L.words = L.stftOff + nF;
+		return L;
+	}
+	// target up; the sums zeroed | the STFT frames (FFT, magnitudes, frame gradients) and the target energies |
+	// the ESR denominators | dy: the ESR term and the frames' gradients added up | (half) dy scaled
+	Groups lossGroups() {
+		const uint32_t T = lossT_, lead = lossLead_, as = as_, n = n_, cap = cap_;
+		const LossLayout L = lossLayout(T);
+		const gpu::LossSpec s = ls_;
+		const bool half = half_, stft = s.mrstftWeight != 0.f, pre = s.preEmph > 0.f;
+		const uint32_t yOff = static_cast<uint32_t>(yOut_d_.off / 4) + lead, tOff = static_cast<uint32_t>(tgt_.off / 4) + lead,
+		               dyOff = static_cast<uint32_t>(dyd_.off / 4) + lead;
+		Groups g;
+		g.push_back([=, this](Batch& b) {
+			std::vector<VkBufferCopy> rc;
+			for (uint32_t e = 0; e < n; e++) rc.push_back({e * T * sizeof(float), aaOff(tgt_, e) + lead * sizeof(float), T * sizeof(float)});
+			b.copyAsync(ioDy_.b, aa_.buf.b, rc);
+			b.fillBuf(lossOut_.b, 0, 8 * sizeof(float));
+		});
+		g.push_back([=, this](Batch& b) {
+			if (stft) {
+				size_t pOff = L.stftOff;
+				for (uint32_t r = 0; r < 3; r++) {
+					const double H = (512u << r) / 2;
+					const float wgt = static_cast<float>(static_cast<double>(s.mrstftWeight) / (3.0 * n * (H + 1) * L.F[r]));
+					b.dispatchAsync(shared().lossStft, {{aa_.buf.b, 0}, {lossFg_.b, 0}, {lossOut_.b, 0}},
+					                {r, T, as, yOff, tOff, cap, static_cast<uint32_t>(pOff), FB(wgt)}, L.F[r], n);
+					pOff += static_cast<size_t>(cap) * L.F[r];
+				}
+			}
+			b.dispatchAsync(shared().lossEnergy, {{aa_.buf.b, 0}, {lossOut_.b, 0}},
+			                {T, as, tOff, pre ? 1u : 0u, FB(s.preEmph), L.enOff}, L.gx, n);
+		});
+		g.push_back([=, this](Batch& b) {
+			b.dispatchAsync(shared().lossDen, {{lossOut_.b, 0}}, {n, T, L.gx, L.enOff, L.denOff, L.g2Off, s.mse ? 1u : 0u, FB(s.floor)}, 1, 1);
+		});
+		g.push_back([=, this](Batch& b) {
+			const uint32_t flags = (s.mse ? 1u : 0u) | (pre ? 2u : 0u) | (stft ? 4u : 0u) | (half ? 8u : 0u);
+			b.dispatchAsync(shared().lossGrad, {{aa_.buf.b, 0}, {lossFg_.b, 0}, {lossOut_.b, 0}},
+			                {T, as, yOff, tOff, dyOff, cap, flags, FB(pre ? s.preEmph : 0.f), L.esrOff, L.g2Off}, L.gx, n);
+		});
+		if (half)
+			g.push_back([=, this](Batch& b) {
+				b.dispatchAsync(shared().lossScale, {{aa_.buf.b, 0}, {lossOut_.b, 0}}, {T, as, dyOff}, L.gx, n);
+			});
+		return g;
+	}
+
 	// Groups: transfers; x0 = rech * input; per layer conv + FiLM + mixin (one kernel); the skip sum; the head; the output
 	// copy.
 	Groups forwardGroupsImpl() {
@@ -714,6 +854,7 @@ private:
 			for (uint32_t e = 0; e < n; e++) rc.push_back({aaOff(yOut_d_, e), e * T * sizeof(float), T * sizeof(float)});
 			b.copyAsync(aa_.buf.b, ioOut_.b, rc);
 		});
+		if (lossMode_) g.pop_back(); // the loss reads the output on the device
 		return g;
 	}
 
@@ -732,9 +873,11 @@ private:
 		const uint32_t T = T_, c = c_, as = as_, n = n_, cpe = chunksPerEx(), wcpe = wChunksPerEx();
 		Groups g;
 		g.push_back([=, this](Batch& b) {
-			std::vector<VkBufferCopy> rc;
-			for (uint32_t e = 0; e < n; e++) rc.push_back({e * T * sizeof(float), aaOff(dyd_, e), T * sizeof(float)});
-			b.copyAsync(ioDy_.b, aa_.buf.b, rc);
+			if (!lossMode_) { // (with the loss on the device, dy is already there)
+				std::vector<VkBufferCopy> rc;
+				for (uint32_t e = 0; e < n; e++) rc.push_back({e * T * sizeof(float), aaOff(dyd_, e), T * sizeof(float)});
+				b.copyAsync(ioDy_.b, aa_.buf.b, rc);
+			}
 			for (uint32_t e = 0; e < n; e++) b.fill(aa_, aaOff(dxs_, e), dxs_.n * sizeof(float));
 		});
 		g.push_back([=, this](Batch& b) {
@@ -788,6 +931,7 @@ private:
 		g.push_back([=, this](Batch& b) {
 			b.copyAsync(fp_.buf.b, ioOut_.b, {{0, 0, static_cast<size_t>(n) * NL * 4 * c * sizeof(float)}});
 			b.copyAsync(pa_.buf.b, paStage_.b, {{0, 0, paBytes_}});
+			if (lossMode_) b.copyAsync(lossOut_.b, ioLossOut_.b, {{0, 0, lossLayout(lossT_).words * sizeof(float)}});
 		});
 		return g;
 	}
@@ -941,6 +1085,30 @@ void stepTogether(const std::vector<StepJob>& jobs, long B, const float* audio, 
 		return;
 	}
 	for (size_t k = 0; k < ts.size(); k++) ts[k]->endBackward(jobs[k].grad);
+}
+
+double stepTogetherGpuLoss(const std::vector<StepJob>& jobs, long B, const float* audio, const float* knobs, long P,
+                           long lead, long T, const float* target, const LossSpec& spec) {
+	std::vector<GpuTier*> ts;
+	for (const StepJob& j : jobs) {
+		ts.push_back(&gpuTierOf(j.tier));
+		ts.back()->begin(B, j.w, audio, knobs, P, true);
+		ts.back()->beginLoss(spec, target, lead, T);
+	}
+	runTogether(ts, &GpuTier::stepGroupsWithLoss);
+	double total = 0;
+	for (GpuTier* t : ts) total += t->lossResult();
+	bool finite = true;
+	for (GpuTier* t : ts) finite = (!t->half() || t->gradientFinite()) && finite;
+	for (GpuTier* t : ts) t->endLoss();
+	if (!finite) { // a half-precision overflow: redo the step in float32
+		for (GpuTier* t : ts) t->forceFp32(true);
+		const double again = stepTogetherGpuLoss(jobs, B, audio, knobs, P, lead, T, target, spec);
+		for (GpuTier* t : ts) t->forceFp32(false);
+		return again;
+	}
+	for (size_t k = 0; k < ts.size(); k++) ts[k]->endBackward(jobs[k].grad);
+	return total;
 }
 
 void forwardTogether(const std::vector<ForwardJob>& jobs, long B, const float* audio, const float* knobs, long P) {

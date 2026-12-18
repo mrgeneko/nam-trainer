@@ -67,6 +67,33 @@ int main() {
 	check("step loss (rel)", rel(lg, lc), 1e-5);
 	for (int i = 0; i < NT; i++) check("step grad (max err / max |grad|)", maxDiff(gg[i], gc[i]) / maxAbs(gc[i]), 1e-4);
 
+	// the loss variants and shapes of the GPU loss (stepTogetherGpuLoss) against the CPU loss: MSE, no pre-emphasis,
+	// no spectral term, other weights and floor; lengths that are not multiples of the STFT hops, other batch sizes
+	{
+		struct V { const char* name; LossConfig c; long B, T; };
+		LossConfig mse = cfg, nopre = cfg, nospec = cfg, other = cfg;
+		mse.mse = true;
+		nopre.preEmph = 0.f;
+		nospec.mrstftWeight = 0.f;
+		other.mrstftWeight = 0.4f;
+		other.floor = 0.3f;
+		other.preEmph = 0.5f;
+		const V vs[] = {{"mse", mse, 8, 2000}, {"no pre-emphasis", nopre, 8, 2000}, {"no spectral term", nospec, 8, 2000},
+		                {"weights", other, 3, 1777}, {"odd length", cfg, 5, 1531}, {"short", cfg, 2, 1030}};
+		for (const V& v : vs) {
+			const Batch bt = makeBatch(v.B, v.T, lead);
+			std::vector<std::vector<float>> g1, g2;
+			const double l1 = cpu.step(w, bt, v.c, g1), l2 = gpu.step(w, bt, v.c, g2);
+			char name[96];
+			std::snprintf(name, sizeof name, "%s: step loss (rel)", v.name);
+			check(name, rel(l2, l1), 1e-5);
+			for (int i = 0; i < NT; i++) {
+				std::snprintf(name, sizeof name, "%s: grad (max err / max |grad|)", v.name);
+				check(name, maxDiff(g2[i], g1[i]) / maxAbs(g1[i]), 1e-4);
+			}
+		}
+	}
+
 	const EvalResult ec = cpu.evaluate(w, val, cfg), eg = gpu.evaluate(w, val, cfg);
 	for (int i = 0; i < NT; i++) {
 		check("evaluate loss (rel)", rel(eg.loss[i], ec.loss[i]), 1e-5);

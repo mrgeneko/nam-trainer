@@ -1,0 +1,89 @@
+#version 450
+// The loss gradient dy of one tier, one thread per sample: the ESR term on pre-emphasised audio (or MSE) and the
+// STFT term gathered from the frames' gradients in fg[] (overlap-add of the frames, then the reflect padding folded
+// back, as loss.cpp), written to the arena's dy array. Also: the squared-error sums of the ESR term per workgroup
+// (part[]) and, in half mode, the largest |dy| (o[0], as float bits: integers order like the floats) for loss_scale.
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) buffer Arena { float ar[]; };
+layout(std430, binding = 1) readonly buffer Fg { float fg[]; };
+layout(std430, binding = 2) buffer Out { uint o[]; }; // g2 (written by loss_den.comp), the sums, the largest |dy|
+
+layout(push_constant) uniform P {
+    uint T;
+    uint as;
+    uint yOff;   // float offsets in the arena of the first sample of the output, the target and dy
+    uint tOff;
+    uint dyOff;
+    uint cap;
+    uint flags;  // 1: mse, 2: pre-emphasis, 4: the STFT term, 8: half storage (track the largest |dy|)
+    float c;     // pre-emphasis coefficient
+    uint pOff;   // word offset in o[] of the squared-error sums
+    uint g2Off;  // of the per-example factors: 2 / (den * B), or for MSE 2 / (B * T)
+} p;
+
+shared float red[256];
+shared uint redm[256];
+
+float dd(uint e, uint v, uint skip) {
+    const uint yb = p.yOff + e * p.as, tb = p.tOff + e * p.as;
+    return (ar[yb + v + skip] - p.c * ar[yb + v]) - (ar[tb + v + skip] - p.c * ar[tb + v]);
+}
+
+float gatherFrames(uint base, uint j, uint N, uint hop, uint F) {
+    // frames f with f * hop <= j < f * hop + N
+    const uint fmax = min(F - 1u, j / hop);
+    const uint fmin = j >= N ? (j - N) / hop + 1u : 0u;
+    float s = 0.0;
+    for (uint f = fmin; f <= fmax; f++) s += fg[base + f * N + (j - f * hop)];
+    return s;
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint u = gl_GlobalInvocationID.x, e = gl_WorkGroupID.y;
+    const bool ok = u < p.T;
+    float grad = 0.0, dsq = 0.0;
+    if (ok) {
+        const float g2e = uintBitsToFloat(o[p.g2Off + e]);
+        if ((p.flags & 1u) != 0u) {
+            const float d = ar[p.yOff + e * p.as + u] - ar[p.tOff + e * p.as + u];
+            grad = g2e * d;
+            dsq = d * d;
+        } else {
+            const uint skip = (p.flags & 2u) != 0u ? 1u : 0u;
+            if (u + skip < p.T) {
+                const float d = dd(e, u, skip);
+                dsq = d * d;
+                grad -= p.c * g2e * d;
+            }
+            if (u >= skip) grad += g2e * dd(e, u - skip, skip);
+        }
+        if ((p.flags & 4u) != 0u) {
+            uint fgBase = 0u;
+            for (uint r = 0u; r < 3u; r++) {
+                const uint N = 512u << r, hop = N / 4u, H = N / 2u, F = 1u + p.T / hop;
+                const uint base = fgBase + e * F * N;
+                grad += gatherFrames(base, H + u, N, hop, F);
+                if (u >= 1u && u <= H) grad += gatherFrames(base, H - u, N, hop, F);
+                if (u + 1u + H >= p.T && u + 2u <= p.T) grad += gatherFrames(base, H + p.T + (p.T - 2u - u), N, hop, F);
+                fgBase += p.cap * F * N;
+            }
+        }
+        ar[p.dyOff + e * p.as + u] = grad;
+    }
+    red[tid] = dsq;
+    redm[tid] = (p.flags & 8u) != 0u ? floatBitsToUint(abs(grad)) : 0u;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            red[tid] += red[tid + s];
+            redm[tid] = max(redm[tid], redm[tid + s]);
+        }
+        barrier();
+    }
+    if (tid == 0u) {
+        o[p.pOff + e * gl_NumWorkGroups.x + gl_WorkGroupID.x] = floatBitsToUint(red[0]);
+        if ((p.flags & 8u) != 0u) atomicMax(o[0], redm[0]);
+    }
+}

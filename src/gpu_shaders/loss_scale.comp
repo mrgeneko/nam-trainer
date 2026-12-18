@@ -1,0 +1,20 @@
+#version 450
+// Half storage: scales dy by the power of two that puts its largest magnitude in [1, 2) (as beginBackward did on the
+// host), and leaves the scale in o[1] for the host to undo on the gradients. NaN, infinity, zero: no scaling.
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) buffer Arena { float ar[]; };
+layout(std430, binding = 1) buffer Out { uint o[]; };
+layout(push_constant) uniform P {
+    uint T;
+    uint as;
+    uint dyOff;
+} p;
+void main() {
+    const uint u = gl_GlobalInvocationID.x, e = gl_WorkGroupID.y;
+    const uint mb = o[0];
+    const uint ex = (mb >> 23) & 255u;
+    float S = 1.0;
+    if (mb != 0u && ex >= 1u && ex <= 250u) S = uintBitsToFloat((254u - ex) << 23);
+    if (u == 0u && e == 0u) o[1] = floatBitsToUint(S);
+    if (u < p.T) ar[p.dyOff + e * p.as + u] *= S;
+}
