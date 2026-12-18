@@ -1,4 +1,5 @@
 #version 450
+#extension GL_GOOGLE_include_directive : require
 // Backward convolution, input gradient, for B examples (group y = example). Uses the transposed weights wt
 // (wt[(k*C+i)*C+j] = wf[((K-1-k)*C+j)*C+i], built on the host):
 //   dx[t][j] = init[t][j] + sum_k sum_i wt[k][i][j] * dh[t + k*dil][i]
@@ -7,11 +8,12 @@
 // dx only at its own row, and the buffers are not declared restrict.
 layout(local_size_x = 64) in;
 layout(constant_id = 0) const uint CS = 8;
+#include "half.glsl"
 
-layout(std430, binding = 0) readonly buffer Dh   { float dh[];   }; // [n + pad][C] per example
+layout(std430, binding = 0) readonly buffer Dh   { uint dh[];     }; // [n + pad][C] per example
 layout(std430, binding = 1) readonly buffer Wt   { float wt[];   }; // [K][C][C] (k, i, j)
-layout(std430, binding = 2) readonly buffer Init { float init[]; }; // [n][C] per example
-layout(std430, binding = 3) writeonly buffer Dx  { float dx[];   }; // [n][C] per example
+layout(std430, binding = 2) readonly buffer Init { uint init[];   }; // [n][C] per example
+layout(std430, binding = 3) writeonly buffer Dx  { uint dx[];     }; // [n][C] per example
 
 layout(push_constant) uniform P {
     uint n;
@@ -24,17 +26,25 @@ layout(push_constant) uniform P {
 void main() {
     uint t = gl_GlobalInvocationID.x;
     if (t >= p.n) return;
-    uint base = gl_WorkGroupID.y * p.as;
+    uint base = gl_WorkGroupID.y * p.as * (HALF != 0u ? 2u : 1u);
     uint o = base + t * CS;
     float acc[CS];
-    for (uint j = 0; j < CS; j++) acc[j] = init[o + j];
+    for (uint j = 0; j < CS; j++) acc[j] = LD(init, o + j);
     for (uint k = 0; k < p.K; k++) {
         uint drow = base + (t + k * p.dil) * CS;
         uint wb = k * CS * CS;
-        for (uint i = 0; i < CS; i++) {
-            float dv = dh[drow + i];
-            for (uint j = 0; j < CS; j++) acc[j] += wt[wb + i * CS + j] * dv;
+        if (HALF != 0u) { // (CS is even) a pair of channels per load
+            for (uint i = 0; i < CS; i += 2u) {
+                const vec2 dv = unpackHalf2x16(dh[(drow + i) >> 1u]);
+                for (uint j = 0; j < CS; j++) acc[j] += wt[wb + i * CS + j] * dv.x;
+                for (uint j = 0; j < CS; j++) acc[j] += wt[wb + (i + 1u) * CS + j] * dv.y;
+            }
+        } else {
+            for (uint i = 0; i < CS; i++) {
+                const float dv = uintBitsToFloat(dh[drow + i]);
+                for (uint j = 0; j < CS; j++) acc[j] += wt[wb + i * CS + j] * dv;
+            }
         }
     }
-    for (uint j = 0; j < CS; j++) dx[o + j] = acc[j];
+    STROW(dx, o, acc, CS);
 }

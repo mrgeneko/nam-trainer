@@ -38,8 +38,12 @@ std::unique_ptr<Tier> makeEngineTier(bool gpu, const Layout& lo, size_t T, size_
 }
 } // namespace
 
-Engine::Engine(std::vector<Layout> tiers, int threads, bool gpu)
+Engine::Engine(std::vector<Layout> tiers, int threads, bool gpu, bool gpuHalf)
     : lo_(std::move(tiers)), gpu_(gpu), go_(std::max(1, threads) + 1), done_(std::max(1, threads) + 1) {
+#ifdef PNAM_WITH_GPU
+	if (gpu) gpu::setHalfTraining(gpuHalf);
+#endif
+	(void)gpuHalf;
 	for (int i = 0; i < std::max(1, threads); i++) workers_.push_back(std::make_unique<Worker>());
 	for (auto& w : workers_) w->thread = std::thread([this, p = w.get()] { loop(*p); });
 }
@@ -161,8 +165,10 @@ double Engine::step(const std::vector<std::vector<float>>& w, const Batch& b, co
 		}
 		gpu::stepTogether(jobs, b.B, b.audio.data(), b.knobs.data(), P,
 		                  [&](const std::vector<const float*>& y, const std::vector<float*>& dy) {
-			                  targets = prepared.get();
-			                  me = meanEnergy(targets);
+			                  if (prepared.valid()) { // (the loss is called again if the step is redone in float32)
+				                  targets = prepared.get();
+				                  me = meanEnergy(targets);
+			                  }
 			                  // the examples' losses run on the worker threads, each with its own loss state
 			                  parallel(static_cast<long>(NT) * b.B, [&](Worker& wk, long task) {
 				                  const long k = task / b.B, e = task % b.B;

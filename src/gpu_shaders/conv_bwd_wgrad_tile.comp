@@ -1,4 +1,5 @@
 #version 450
+#extension GL_GOOGLE_include_directive : require
 // Weight-gradient partial sums, register-blocked. One workgroup per (chunk of samples of one example, block of
 // NCw "combos"); a combo is one input channel j, a block of up to IB output channels i and a block of up to KB taps:
 //   part[chunk][(k*C+j)*C+i] = sum over the chunk's samples t of d[t][i] * x[t + k*dil][j]
@@ -9,12 +10,13 @@
 // specialization constant: the index math folds and the channel-block guards resolve at pipeline creation.
 layout(local_size_x = 256) in;
 layout(constant_id = 0) const uint CS = 8;
+#include "half.glsl"
 const uint IB = 8;  // output channels per thread
 const uint KBM = 6; // taps per thread, at most
 const uint SL = 8;  // accumulator slots combined per round of the final sum
 
-layout(std430, binding = 0) readonly buffer D    { float d[];    }; // [n][C] per example (stride as)
-layout(std430, binding = 1) readonly buffer X    { float x[];    }; // [n + pad][C] per example
+layout(std430, binding = 0) readonly buffer D    { uint d[];     }; // [n][C] per example (stride as)
+layout(std430, binding = 1) readonly buffer X    { uint x[];     }; // [n + pad][C] per example
 layout(std430, binding = 2) writeonly buffer Part { float part[]; }; // [nChunks][K*C*C]
 
 layout(push_constant) uniform P {
@@ -36,7 +38,7 @@ void main() {
     const uint b = ch / p.chunksPerEx, cIdx = ch % p.chunksPerEx;
     const uint CH = (p.n + p.chunksPerEx - 1) / p.chunksPerEx;
     const uint r0 = cIdx * CH, r1 = min(p.n, r0 + CH);
-    const uint base = b * p.as;
+    const uint base = b * p.as * (HALF != 0u ? 2u : 1u);
     const uint IBn = (C + IB - 1) / IB, KBn = (p.K + p.KB - 1) / p.KB;
     const uint NCw = p.NCw, G = 256 / NCw;
     const uint cl = lid % NCw, g = lid / NCw;
@@ -54,10 +56,15 @@ void main() {
     if (live) {
         for (uint r = r0 + g; r < r1; r += G) {
             float dv[IB];
-            for (uint ii = 0; ii < IB; ii++) dv[ii] = ii < ni ? d[base + r * C + i0 + ii] : 0.0;
+            for (uint ii = 0; ii < IB; ii += 2u) {
+                const uint at = base + r * C + i0 + ii;
+                const vec2 v = ii + 1u < ni ? LD2(d, at) : (ii < ni ? vec2(LD(d, at), 0.0) : vec2(0.0));
+                dv[ii] = v.x;
+                dv[ii + 1u] = v.y;
+            }
             for (uint kk = 0; kk < KBM; kk++) {
                 if (kk < nk) {
-                    const float xv = x[base + (r + (k0 + kk) * p.dil) * C + j];
+                    const float xv = LD(x, base + (r + (k0 + kk) * p.dil) * C + j);
                     for (uint ii = 0; ii < IB; ii++) acc[kk][ii] += xv * dv[ii];
                 }
             }

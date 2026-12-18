@@ -35,7 +35,9 @@ struct EvalResult {
 
 class Engine {
 public:
-	Engine(std::vector<Layout> tiers, int threads, bool gpu = false); // gpu: Vulkan tiers (build with PNAM_GPU=ON)
+	// gpu: Vulkan tiers (build with PNAM_GPU=ON). gpuHalf: their training steps keep activations and gradients in half
+	// precision (gpu::setHalfTraining; even widths only, validation stays float32)
+	Engine(std::vector<Layout> tiers, int threads, bool gpu = false, bool gpuHalf = false);
 	~Engine();
 	int threads() const { return static_cast<int>(workers_.size()); }
 	const std::vector<Layout>& layouts() const { return lo_; }

@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -41,6 +42,8 @@ uint32_t FB(float f) {
 	return u;
 }
 
+std::atomic<bool> gHalfTraining{false};
+
 int padOf(int i) { return (KERNEL[i] - 1) * DILATION[i]; }
 int padMaxOf() {
 	int m = 0;
@@ -49,16 +52,17 @@ int padMaxOf() {
 }
 
 // ---- shared device, pipelines and the GPU lock (one device, one queue) ----
-// the kernels specialized for the channel count (specialization constant 0), built once per width
+// the kernels specialized for the channel count (specialization constant 0) and the activation storage (constant 1:
+// float32 or half, half.glsl), built once per (width, storage)
 struct WidthPipes {
-	vku::Pipe convFilm, convBwdDx, wgradTile, mixinFilmBwd;
+	vku::Pipe convFilm, convBwdDx, wgradTile, mixinFilmBwd, skipSum, gainGradPart, headFwd, headDskip, headPart, inputGain;
 };
 struct Shared {
 	vku::Ctx ctx;
 	std::mutex mu;
-	vku::Pipe ctlScatter, skipSum, chunkReduce, gainGradPart, headFwd, headDskip, headPart, inputGain;
+	vku::Pipe ctlScatter, chunkReduce;
 	std::mutex widthMu;
-	std::map<uint32_t, WidthPipes> byWidth; // node-based: references stay valid as widths are added
+	std::map<uint32_t, WidthPipes> byWidth; // key: C * 2 + half // node-based: references stay valid as widths are added
 };
 
 #ifndef PNAM_GPU_SHADER_DIR
@@ -78,29 +82,34 @@ Shared& shared() {
 		vku::init(sh->ctx);
 		auto& c = sh->ctx;
 		sh->ctlScatter = vku::makePipe(c, shaderPath("ctl_scatter.spv").c_str(), 2, PUSH_BYTES);
-		sh->skipSum = vku::makePipe(c, shaderPath("skip_sum.spv").c_str(), 2, PUSH_BYTES);
 		sh->chunkReduce = vku::makePipe(c, shaderPath("chunk_reduce.spv").c_str(), 2, PUSH_BYTES);
-		sh->gainGradPart = vku::makePipe(c, shaderPath("input_gain_grad_part.spv").c_str(), 3, PUSH_BYTES);
-		sh->headFwd = vku::makePipe(c, shaderPath("head_fwd.spv").c_str(), 4, PUSH_BYTES);
-		sh->headDskip = vku::makePipe(c, shaderPath("head_bwd_dskip.spv").c_str(), 3, PUSH_BYTES);
-		sh->headPart = vku::makePipe(c, shaderPath("head_bwd_part.spv").c_str(), 4, PUSH_BYTES);
-		sh->inputGain = vku::makePipe(c, shaderPath("input_gain.spv").c_str(), 3, PUSH_BYTES);
 		return sh;
 	}();
 	return *s;
 }
 
-const WidthPipes& widthPipes(uint32_t C) {
+const WidthPipes& widthPipes(uint32_t C, bool half) {
 	Shared& sh = shared();
 	std::lock_guard<std::mutex> lk(sh.widthMu);
-	auto it = sh.byWidth.find(C);
+	const uint32_t key = C * 2 + (half ? 1 : 0);
+	auto it = sh.byWidth.find(key);
 	if (it == sh.byWidth.end()) {
 		WidthPipes w;
-		w.convFilm = vku::makePipe(sh.ctx, shaderPath("conv_film_fwd.spv").c_str(), 12, PUSH_BYTES, &C);
-		w.convBwdDx = vku::makePipe(sh.ctx, shaderPath("conv_bwd_dx.spv").c_str(), 4, PUSH_BYTES, &C);
-		w.wgradTile = vku::makePipe(sh.ctx, shaderPath("conv_bwd_wgrad_tile.spv").c_str(), 3, PUSH_BYTES, &C);
-		w.mixinFilmBwd = vku::makePipe(sh.ctx, shaderPath("mixin_film_bwd.spv").c_str(), 9, PUSH_BYTES, &C);
-		it = sh.byWidth.emplace(C, w).first;
+		const uint32_t spec[2] = {C, half ? 1u : 0u}; // width, storage
+		auto mk = [&](const char* spv, uint32_t nbind) {
+			return vku::makePipe(sh.ctx, shaderPath(spv).c_str(), nbind, PUSH_BYTES, spec, 2);
+		};
+		w.convFilm = mk("conv_film_fwd.spv", 12);
+		w.convBwdDx = mk("conv_bwd_dx.spv", 4);
+		w.wgradTile = mk("conv_bwd_wgrad_tile.spv", 3);
+		w.mixinFilmBwd = mk("mixin_film_bwd.spv", 9);
+		w.skipSum = mk("skip_sum.spv", 2);
+		w.gainGradPart = mk("input_gain_grad_part.spv", 3);
+		w.headFwd = mk("head_fwd.spv", 4);
+		w.headDskip = mk("head_bwd_dskip.spv", 3);
+		w.headPart = mk("head_bwd_part.spv", 4);
+		w.inputGain = mk("input_gain.spv", 3);
+		it = sh.byWidth.emplace(key, w).first;
 	}
 	return it->second;
 }
@@ -235,7 +244,7 @@ public:
 	      D_(lo.D), padMax_(padMaxOf()) {
 		if (c_ < 1) throw std::runtime_error("gpu tier: no channels");
 		if (cap_ < 1) throw std::runtime_error("gpu tier: capacity must be at least 1");
-		wp_ = &widthPipes(static_cast<uint32_t>(c_));
+		setMode(false);
 		plan();
 	}
 
@@ -268,8 +277,9 @@ public:
 	// begin (host: weights, control, inputs into the staging buffers), forwardGroups recorded and run, endForward
 	// (outputs into y()); then for a step, the loss into dy(), beginBackward, backwardGroups recorded and run,
 	// endBackward (gradient).
-	void begin(long B, const float* w, const float* audio, const float* knobs, long P) {
+	void begin(long B, const float* w, const float* audio, const float* knobs, long P, bool training = false) {
 		if (P != P_) throw std::runtime_error("gpu tier: knob count mismatch");
+		setMode(training && halfTraining() && !forceFp32_ && c_ % 2 == 0);
 		if (B < 1 || B > cap_) throw std::runtime_error("gpu tier: batch size outside the tier capacity");
 		n_ = static_cast<uint32_t>(B);
 		const size_t T = T_, C = c_;
@@ -291,7 +301,50 @@ public:
 	}
 	const float* y() const { return yOut_.data(); }
 	float* dy() { return dy_.data(); }
-	void beginBackward() { std::memcpy(ioDyMap_, dy_.data(), static_cast<size_t>(n_) * T_ * sizeof(float)); }
+	// uploads dy; with half storage scaled by a power of two that puts its largest value in [1, 2) (the gradients are
+	// far below half precision's smallest normal number otherwise), undone when the gradient is read back
+	void beginBackward() {
+		const size_t cnt = static_cast<size_t>(n_) * T_;
+		invS_ = 1.f;
+		if (half_) {
+			// the largest magnitude, by the bits of |dy| (integers order like the floats; NaN and infinity compare above
+			// every finite value), with independent accumulators so that the loop runs wide
+			const uint32_t* u = reinterpret_cast<const uint32_t*>(dy_.data());
+			uint32_t mu[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+			size_t i8 = 0;
+			for (; i8 + 8 <= cnt; i8 += 8)
+				for (int k = 0; k < 8; k++) mu[k] = std::max(mu[k], u[i8 + k] & 0x7FFFFFFFu);
+			for (; i8 < cnt; i8++) mu[0] = std::max(mu[0], u[i8] & 0x7FFFFFFFu);
+			uint32_t mbits = 0;
+			for (int k = 0; k < 8; k++) mbits = std::max(mbits, mu[k]);
+			float m;
+			std::memcpy(&m, &mbits, sizeof m);
+			if (m > 0 && std::isfinite(m)) {
+				const float S = std::ldexp(1.f, -std::ilogb(m));
+				invS_ = 1.f / S;
+				float* dst = reinterpret_cast<float*>(ioDyMap_);
+				for (size_t i = 0; i < cnt; i++) dst[i] = dy_[i] * S;
+				return;
+			}
+		}
+		std::memcpy(ioDyMap_, dy_.data(), cnt * sizeof(float));
+	}
+	bool half() const { return half_; }
+	// after the backward pass: false if a gradient overflowed half precision (then redo the step with forceFp32)
+	bool gradientFinite() {
+		vku::invalidate(shared().ctx, ioOut_, 0);
+		vku::invalidate(shared().ctx, paStage_, 0);
+		const float* pa = reinterpret_cast<const float*>(paStageMap_);
+		for (int l = 0; l < NL; l++)
+			for (Ref r : {L_[l].gwf, L_[l].gl1, L_[l].gl1b})
+				for (size_t k = 0; k < r.n; k++)
+					if (!std::isfinite(pa[r.off / 4 + k])) return false;
+		const float* o = reinterpret_cast<const float*>(ioOutMap_);
+		for (size_t k = 0, n = static_cast<size_t>(n_) * NL * 4 * c_; k < n; k++)
+			if (!std::isfinite(o[k])) return false;
+		return true;
+	}
+	void forceFp32(bool f) { forceFp32_ = f; }
 	Groups backwardGroups() { return backwardGroupsImpl(); }
 	void endBackward(float* grad) {
 		vku::invalidate(shared().ctx, ioOut_, 0);
@@ -317,7 +370,12 @@ private:
 	int padMax_;
 	uint32_t as_ = 0; // per-example stride of the activation arena, floats
 	uint32_t n_ = 0;  // examples in the current batch (begin)
-	const WidthPipes* wp_ = nullptr; // the kernels specialized for c_
+	const WidthPipes* wp_ = nullptr; // the kernels specialized for c_ and the current storage
+	bool half_ = false;              // the activation arrays are half in this pass (half.glsl)
+	bool forceFp32_ = false;
+	int arenaMode_ = 0;              // storage the activation arena was last used with: its zero pads depend on it
+	float invS_ = 1.f;               // 1 / the loss scale of the backward pass in progress
+	size_t eb_ = 4;                  // bytes per element of the half-capable arrays
 	size_t paBytes_ = 0, aaBytesOne_ = 0;
 
 	// device-local. Chunk partial sums, one buffer per gradient that can be in flight at the same time:
@@ -374,6 +432,14 @@ private:
 		dh_ = alloc(aa_, (T + padMax_) * c);
 		dxs_ = alloc(aa_, T * c);
 	}
+
+	void setMode(bool half) {
+		half_ = half;
+		eb_ = half ? 2 : 4;
+		wp_ = &widthPipes(static_cast<uint32_t>(c_), half);
+	}
+	// byte offset of a sub-range of a half-capable array, floatOff elements in
+	Ref esub(Ref r, size_t elemOff, size_t n) const { return {r.off + elemOff * eb_, n}; }
 
 	void plan() {
 		build([](Arena& a, size_t n) {
@@ -434,7 +500,8 @@ private:
 	}
 
 	void paRead(Ref r, float* dst, size_t n) {
-		std::memcpy(dst, reinterpret_cast<const float*>(paStageMap_) + r.off / 4, n * sizeof(float));
+		const float* src = reinterpret_cast<const float*>(paStageMap_) + r.off / 4;
+		for (size_t k = 0; k < n; k++) dst[k] = src[k] * invS_; // the gradients (invS_: the loss scale of half storage)
 	}
 	void paWrite(Ref r, const float* src, size_t n) { std::memcpy(paHost_.data() + r.off / 4, src, n * sizeof(float)); }
 	// Byte offsets into the host-visible readback buffer: the outputs after the forward pass, the FiLM sums after
@@ -518,7 +585,7 @@ private:
 	// Runs B examples. loss == nullptr: forward only. grad != nullptr: backward, accumulated over the batch.
 	void runBatch(long B, const float* w, const float* audio, const float* knobs, const BatchLossFn* loss,
 	              float* grad, float* y) {
-		begin(B, w, audio, knobs, P_);
+		begin(B, w, audio, knobs, P_, grad != nullptr);
 		{
 			const Groups g = forwardGroups();
 			Batch b;
@@ -533,6 +600,12 @@ private:
 			Batch b;
 			recordGroups(b, {&g});
 			b.run();
+			if (half_ && !gradientFinite()) { // a half-precision overflow: redo the pass in float32
+				forceFp32_ = true;
+				runBatch(B, w, audio, knobs, loss, grad, y);
+				forceFp32_ = false;
+				return;
+			}
 			endBackward(grad);
 		}
 		if (y) std::memcpy(y, yOut_.data(), static_cast<size_t>(n_) * T_ * sizeof(float));
@@ -567,6 +640,12 @@ private:
 	Groups forwardGroupsImpl() {
 		const uint32_t T = T_, c = c_, as = as_, n = n_;
 		Groups g;
+		if (arenaMode_ != (half_ ? 1 : 0)) {
+			// the zero pads (the history in front of every layer's input, the skip accumulator's, the tail of dh) are
+			// at other bytes in the other storage: zero the arena again
+			arenaMode_ = half_ ? 1 : 0;
+			g.push_back([=, this](Batch& b) { b.fill(aa_, 0, aaBytesOne_ * cap_); });
+		}
 		g.push_back([=, this](Batch& b) {
 			b.copyAsync(paStage_.b, pa_.buf.b, {{0, 0, paBytes_}});
 			// (the front pads read before they are written stay zero from plan(); every other activation is fully
@@ -584,15 +663,15 @@ private:
 			                 static_cast<uint32_t>(L_[0].gm.off / sizeof(float)),
 			                 static_cast<uint32_t>(L_[0].bt.off / sizeof(float)), ls},
 			                (n * NL * 2 * c + 63) / 64, 1);
-			b.dispatchAsync(shared().inputGain,
-			                {bind(aa_, inp_), bind(pa_, rech_), bindOff(aa_, sub(L_[0].x, padMax_ * c, T * c).off)},
-			                {T, c, as}, (T * c + 63) / 64, n);
+			b.dispatchAsync(wp_->inputGain,
+			                {bind(aa_, inp_), bind(pa_, rech_), bindOff(aa_, esub(L_[0].x, padMax_ * c, T * c).off)},
+			                {T, c, as}, ((T * c + 1) / 2 + 63) / 64, n); // one invocation per pair of elements
 		});
 		// sk (+)= a_l0 + ... + a_{l1-1}
 		auto skipSum = [=, this](Batch& b, int l0, int l1) {
 			const uint32_t ls = static_cast<uint32_t>((L_[1].a.off - L_[0].a.off) / sizeof(float));
-			b.dispatchAsync(shared().skipSum, {bind(aa_, L_[l0].a), bindOff(aa_, sub(sk_, (HK - 1) * c, T * c).off)},
-			                {T * c, as, ls, static_cast<uint32_t>(l1 - l0), l0 > 0 ? 1u : 0u}, (T * c + 255) / 256, n);
+			b.dispatchAsync(wp_->skipSum, {bind(aa_, L_[l0].a), bindOff(aa_, esub(sk_, (HK - 1) * c, T * c).off)},
+			                {T * c, as, ls, static_cast<uint32_t>(l1 - l0), l0 > 0 ? 1u : 0u}, ((T * c + 1) / 2 + 255) / 256, n);
 		};
 		for (int i = 0; i < NL; i++) {
 			// conv + FiLM + mixin in one kernel: h = conv + mix*in, a = leaky(h*gm + bt), sk += a, and (not in the last
@@ -602,9 +681,9 @@ private:
 				const LayerRefs& L = L_[i];
 				const uint32_t K = KERNEL[i], dil = DILATION[i], pad = padOf(i);
 				const bool mixin = i < NL - 1;
-				const Ref xv = sub(L.x, (padMax_ - pad) * c, (pad + T) * c);
+				const Ref xv = esub(L.x, (padMax_ - pad) * c, (pad + T) * c);
 				// the last layer writes no x_{i+1}: bind its own input there (not written)
-				const Ref xn = sub(mixin ? L_[i + 1].x : L.x, padMax_ * c, T * c);
+				const Ref xn = esub(mixin ? L_[i + 1].x : L.x, padMax_ * c, T * c);
 				b.dispatchAsync(wp_->convFilm,
 				                {bindOff(aa_, xv.off), bind(pa_, L.wf), bind(pa_, L.bias), bind(aa_, L.hpre), bind(aa_, inp_),
 				                 bind(aa_, L.gm), bind(aa_, L.bt), bind(pa_, L.mix), bind(aa_, L.a),
@@ -616,7 +695,7 @@ private:
 		}
 		g.push_back([=, this](Batch& b) { skipSum(b, (NL - 1) / SKIP_EVERY * SKIP_EVERY, NL); });
 		g.push_back([=, this](Batch& b) {
-			b.dispatchAsync(shared().headFwd, {bind(aa_, sk_), bind(pa_, hw_), bind(aa_, yRaw_), bind(aa_, yOut_d_)},
+			b.dispatchAsync(wp_->headFwd, {bind(aa_, sk_), bind(pa_, hw_), bind(aa_, yRaw_), bind(aa_, yOut_d_)},
 			                {T, c, HK, FB(hbias_), FB(headScale_), as}, (T + 63) / 64, n);
 		});
 		g.push_back([=, this](Batch& b) {
@@ -648,9 +727,9 @@ private:
 			for (uint32_t e = 0; e < n; e++) b.fill(aa_, aaOff(dxs_, e), dxs_.n * sizeof(float));
 		});
 		g.push_back([=, this](Batch& b) {
-			b.dispatchAsync(shared().headDskip, {bind(aa_, dyd_), bind(pa_, hw_), bind(aa_, dskip_)},
-			                {T, c, HK, FB(hbias_), FB(headScale_), as}, ((T + HK - 1) * c + 63) / 64, n);
-			b.dispatchAsync(shared().headPart, {bind(aa_, sk_), bind(aa_, dyd_), bind(aa_, yRaw_), {wsA_.buf.b, 0}},
+			b.dispatchAsync(wp_->headDskip, {bind(aa_, dyd_), bind(pa_, hw_), bind(aa_, dskip_)},
+			                {T, c, HK, FB(hbias_), FB(headScale_), as}, (((T + HK - 1) * c + 1) / 2 + 63) / 64, n);
+			b.dispatchAsync(wp_->headPart, {bind(aa_, sk_), bind(aa_, dyd_), bind(aa_, yRaw_), {wsA_.buf.b, 0}},
 			                {T, c, HK, FB(hbias_), FB(headScale_), as, wcpe}, nWChunks(n), 1);
 		});
 		for (int i = NL - 1; i >= 0; i--) {
@@ -665,7 +744,7 @@ private:
 					reduce(b, wsA_, ghbias_, 1, nWChunks(n), W, HK * c);
 					reduce(b, wsA_, gscale_, 1, nWChunks(n), W, HK * c + 1);
 				}
-				const Ref dsRows = sub(dskip_, (HK - 1) * c, T * c);
+				const Ref dsRows = esub(dskip_, (HK - 1) * c, T * c);
 				b.dispatchAsync(wp_->mixinFilmBwd,
 				                {bind(aa_, dxs_), bind(pa_, L.l1t), bindOff(aa_, dsRows.off), bind(aa_, L.bt), bind(aa_, L.hpre),
 				                 bind(aa_, inp_), bind(aa_, L.gm), bind(aa_, dh_), {wsB_.buf.b, 0}},
@@ -682,7 +761,7 @@ private:
 				b.dispatchAsync(shared().chunkReduce, {{wsB_.buf.b, 0}, {fp_.buf.b, 0}},
 				                {wcpe, 5 * c, c, NL * 4 * c, 0, static_cast<uint32_t>(i) * 4 * c}, 4 * c, n);
 				const uint32_t K = KERNEL[i], dil = DILATION[i], pad = padOf(i);
-				const Ref xv = sub(L.x, (padMax_ - pad) * c, (pad + T) * c);
+				const Ref xv = esub(L.x, (padMax_ - pad) * c, (pad + T) * c);
 				wgradPart(b, bind(aa_, dh_), bindOff(aa_, xv.off), wsA_, dil, K, n);
 				b.dispatchAsync(wp_->convBwdDx, {bind(aa_, dh_), bind(pa_, L.wt), bind(aa_, dxs_), bind(aa_, dxs_)},
 				                {T, dil, K, c, as}, convGroups(), n);
@@ -691,7 +770,7 @@ private:
 		// the first layer's weight reduce, and the input gain: grad rech[j] = sum over the batch of dx0[t][j] * in[t]
 		g.push_back([=, this](Batch& b) {
 			reduce(b, wsA_, L_[0].gwf, KERNEL[0] * c * c, nWChunks(n), KERNEL[0] * c * c);
-			b.dispatchAsync(shared().gainGradPart, {bind(aa_, dxs_), bind(aa_, inp_), {wsB_.buf.b, 0}}, {T, c, as, cpe},
+			b.dispatchAsync(wp_->gainGradPart, {bind(aa_, dxs_), bind(aa_, inp_), {wsB_.buf.b, 0}}, {T, c, as, cpe},
 			                nChunks(n), 1);
 		});
 		g.push_back([=, this](Batch& b) { reduce(b, wsB_, grech_, c, nChunks(n), c); });
@@ -717,6 +796,8 @@ private:
 		const size_t partFloats = static_cast<size_t>(n) * NL * 4 * c;
 		outH_.resize(partFloats);
 		std::memcpy(outH_.data(), ioOutMap_, partFloats * sizeof(float));
+		if (invS_ != 1.f)
+			for (float& v : outH_) v *= invS_;
 		const float* outF = outH_.data();
 		std::vector<float> grech(c);
 		paRead(grech_, grech.data(), c);
@@ -786,6 +867,9 @@ private:
 
 } // namespace
 
+void setHalfTraining(bool on) { gHalfTraining = on; }
+bool halfTraining() { return gHalfTraining; }
+
 bool available() {
 	try {
 		shared();
@@ -824,7 +908,7 @@ void stepTogether(const std::vector<StepJob>& jobs, long B, const float* audio, 
 	std::vector<GpuTier*> ts;
 	for (const StepJob& j : jobs) {
 		ts.push_back(&gpuTierOf(j.tier));
-		ts.back()->begin(B, j.w, audio, knobs, P);
+		ts.back()->begin(B, j.w, audio, knobs, P, true);
 	}
 	runTogether(ts, &GpuTier::forwardGroups);
 	std::vector<const float*> y;
@@ -837,6 +921,14 @@ void stepTogether(const std::vector<StepJob>& jobs, long B, const float* audio, 
 	loss(y, dy);
 	for (GpuTier* t : ts) t->beginBackward();
 	runTogether(ts, &GpuTier::backwardGroups);
+	bool finite = true;
+	for (GpuTier* t : ts) finite = (!t->half() || t->gradientFinite()) && finite;
+	if (!finite) { // a half-precision overflow: redo the step in float32 (the gradients are not yet accumulated)
+		for (GpuTier* t : ts) t->forceFp32(true);
+		stepTogether(jobs, B, audio, knobs, P, loss);
+		for (GpuTier* t : ts) t->forceFp32(false);
+		return;
+	}
 	for (size_t k = 0; k < ts.size(); k++) ts[k]->endBackward(jobs[k].grad);
 }
 

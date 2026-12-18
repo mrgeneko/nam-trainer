@@ -1,5 +1,5 @@
 // Wall-clock time of whole training steps and validation passes through the Engine, as the trainer runs them.
-// Usage: PNAM_GPU_SHADERS=<folder with the .spv files> engine_bench [widths=4,6,8] [B=16] [T=44100] [cpu]
+// Usage: [HALF=1] PNAM_GPU_SHADERS=<folder with the .spv files> engine_bench [widths=4,6,8] [B=16] [T=44100] [cpu]
 // Prints the best and median of 10 steps after 3 warm-up steps, and the best of 3 validation passes (B = 64).
 #include <algorithm>
 #include <chrono>
@@ -56,7 +56,7 @@ int main(int argc, char** argv) {
 	};
 	const Batch train = makeBatch(B), val = makeBatch(64);
 	LossConfig cfg;
-	Engine e(los, 6, gpu);
+	Engine e(los, std::getenv("THREADS") ? std::atoi(std::getenv("THREADS")) : 6, gpu, std::getenv("HALF") != nullptr); // HALF=1: half-precision training steps
 	std::vector<std::vector<float>> g;
 	auto now = [] { return std::chrono::steady_clock::now(); };
 	auto ms = [](auto a, auto b) { return std::chrono::duration<double>(b - a).count() * 1e3; };

@@ -1,26 +1,31 @@
 #version 450
+#extension GL_GOOGLE_include_directive : require
 // The skip accumulator for B examples (group y = example), a few layers at a time: sk[e] (+)= a_l0[e] + ... + a_{l0+L-1}[e],
 // added in layer order (as a per-layer sk += a would), so the result is the same. The first call starts from 0
-// (accumulate = 0). The layers' activations sit at a fixed stride ls (floats) in the activation arena, from the bound
-// offset of layer l0's.
+// (accumulate = 0). The layers' activations sit at a fixed stride ls (floats of the float32 layout) in the activation
+// arena, from the bound offset of layer l0's. One invocation per pair of elements (half.glsl).
 layout(local_size_x = 256) in;
+#include "half.glsl"
 
-layout(std430, binding = 0) readonly buffer A    { float a[];  }; // layer l, example e: [n][C] at e*as + l*ls
-layout(std430, binding = 1) buffer Sk  { float sk[]; }; // [n][C] per example
+layout(std430, binding = 0) readonly buffer A    { uint a[];  }; // layer l, example e: [n][C] at e*as + l*ls
+layout(std430, binding = 1) buffer Sk  { uint sk[]; }; // [n][C] per example
 
 layout(push_constant) uniform P {
     uint count; // n * C
-    uint as;    // per-example stride of the activation arena (floats)
-    uint ls;    // stride between layers' activations (floats)
+    uint as;    // per-example stride of the activation arena (floats of the float32 layout)
+    uint ls;    // stride between layers' activations (floats of the float32 layout)
     uint L;     // layers
     uint accumulate;
 } p;
 
 void main() {
-    const uint idx = gl_GlobalInvocationID.x;
+    const uint idx = gl_GlobalInvocationID.x * 2u;
     if (idx >= p.count) return;
-    const uint base = gl_WorkGroupID.y * p.as + idx;
-    float s = p.accumulate != 0u ? sk[base] : 0.0;
-    for (uint l = 0; l < p.L; l++) s += a[base + l * p.ls];
-    sk[base] = s;
+    const uint sc = HALF != 0u ? 2u : 1u;
+    const uint base = gl_WorkGroupID.y * p.as * sc + idx, lstride = p.ls * sc;
+    const bool two = idx + 1u < p.count;
+    vec2 s = vec2(0.0);
+    if (p.accumulate != 0u) s = two ? LD2(sk, base) : vec2(LD(sk, base), 0.0);
+    for (uint l = 0; l < p.L; l++) s += two ? LD2(a, base + l * lstride) : vec2(LD(a, base + l * lstride), 0.0);
+    if (two) ST2(sk, base, s) else sk[base] = floatBitsToUint(s.x);
 }

@@ -103,6 +103,10 @@ Options parseOptions(const std::vector<std::string>& args) {
 			throw std::runtime_error("--device " + v + ": use cpu, auto or vulkan");
 		o.device = v == "auto" ? "cpu" : v;
 	};
+	valued["--gpu-precision"] = [&o](const std::string& v) {
+		if (v != "fp32" && v != "fp16") throw std::runtime_error("--gpu-precision " + v + ": use fp32 or fp16");
+		o.gpuPrecision = v;
+	};
 	valued["--amp"] = [](const std::string& v) {
 		if (v != "off") throw std::runtime_error("--amp " + v + ": mixed precision is not implemented");
 	};
@@ -296,6 +300,8 @@ std::string usageText() {
 	       "  --rollback-factor (0=off) --rollback-lr-scale (0.5) --rollback-every (25) --rollback-patience (1)\n"
 	       "  --rollback-lr-recover (0)  --max-rollbacks (5)  --skip-param-sensitivity  --skip-per-combo-esr\n"
 	       "  --device cpu|auto|vulkan (vulkan: build with -DPNAM_GPU=ON)  --amp off  (only these values)\n"
+	       "  --gpu-precision fp32|fp16 (fp32; with --device vulkan only: fp16 keeps the training steps' activations and\n"
+	       "    gradients in half precision, about 25% faster; even widths only, validation stays fp32)\n"
 	       "Static (single-setting) model:\n"
 	       "  --static   --dataset DIR holds input.wav (or sweep.wav) and target.wav, optional config.json (name, gear_*);\n"
 	       "             trains with no knobs; one width writes a plain WaveNet .nam, several (default 3,8) a\n"
