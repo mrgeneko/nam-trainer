@@ -28,6 +28,13 @@ int main() {
 	    {"bounds C=8 H=8", Layout(8, 8, 8, 0.2f, 2.f, 3.f)},
 	    {"wide C=16 H=16", Layout(16, 8, 16)},
     {"max C=32 H=8", Layout(32, 8, 8)},
+	    // the widths parametric models train at: 4 to 10
+	    {"C=4 H=8", Layout(4, 8, 8)},
+	    {"C=5 H=8", Layout(5, 8, 8)},
+	    {"C=6 H=8 bounds", Layout(6, 8, 8, 0.2f, 2.f, 3.f)},
+	    {"C=7 H=8", Layout(7, 8, 8)},
+	    {"C=9 H=8", Layout(9, 8, 8)},
+	    {"C=10 H=8", Layout(10, 8, 8)},
 	};
 	bool ok = true;
 	for (const Cfg& cf : cfgs) {
