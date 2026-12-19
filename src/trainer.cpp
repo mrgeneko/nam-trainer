@@ -129,6 +129,23 @@ struct Run {
 	double epochMaxLoss = 0;
 	long spikedTotal = 0;
 	bool stressOn() const { return !stressPlan.empty(); }
+	std::vector<Crop> learned;
+	std::vector<double> learnedBest;
+	// ESR of the pinned failing crops (one batch), per tier; the first healthy evaluation after they are added sets the
+	// baseline, and later ones more than stressFactor x that are unhealthy
+	std::vector<int> learnedCheck(bool& nonfinite) {
+		std::vector<int> bad;
+		if (learned.empty()) return bad;
+		Batch vb = makeBatch(learned.data(), static_cast<int>(learned.size()));
+		vb.meanEnergy = meanTargetEnergy(vb, loss);
+		const EvalResult r = engine->evaluate(effective(), vb, loss);
+		for (int i = 0; i < nt; i++) {
+			if (!std::isfinite(r.esr[i])) { bad.push_back(i); nonfinite = true; }
+			else if (std::isfinite(learnedBest[i]) && r.esr[i] > opt.stressFactor * learnedBest[i]) bad.push_back(i);
+			else learnedBest[i] = std::min(learnedBest[i], r.esr[i]);
+		}
+		return bad;
+	}
 	Json captureChain;
 
 	void emit(const Json& j) const {
@@ -270,7 +287,24 @@ struct Run {
 		}
 		if (spikeBad)
 			why += (why.empty() ? "" : ", ") + std::to_string(epochSpikes) + " spiked steps";
-		if (!guard.diverged(esr, bestEsr).empty()) diagnoseValidation(epoch);
+		if (!guard.diverged(esr, bestEsr).empty()) {
+			const auto worst = diagnoseValidation(epoch);
+			if (opt.learnFailures > 0 && !worst.empty()) {
+				size_t added = 0;
+				for (const Crop& c : worst) {
+					bool have = false;
+					for (const Crop& l : learned) have = have || (l.combo == c.combo && std::labs(l.start - c.start) < ds->cropLen() / 8);
+					if (!have) { learned.push_back(c); added++; }
+				}
+				while (static_cast<long>(learned.size()) > opt.learnFailures) learned.erase(learned.begin());
+				if (added) {
+					ds->setPinned(learned, opt.learnFraction);
+					learnedBest.assign(nt, std::numeric_limits<double>::infinity());
+					std::fprintf(stderr, "  [learn] %zu new failing crop(s); %zu pinned: %.0f%% of the training crops now start there, and their ESR is checked each epoch\n",
+					             added, learned.size(), opt.learnFraction * 100);
+				}
+			}
+		}
 		if (trigger && guard.canRollback() && !snapshots.empty()) {
 			if (snapshots.size() > 1 && snapshots.back().epoch == lastRestored) {
 				std::fprintf(stderr, "  [rollback] the epoch-%ld snapshot diverged again; stepping back to epoch %ld\n",
@@ -313,8 +347,8 @@ struct Run {
 	// After a validation divergence: score every validation crop alone and name the worst ones (combo, knob values, start),
 	// so the failing region is known instead of a batch mean. Only for fixed validation windows (random ones would draw from
 	// the numpy stream); the RNG streams are put back, so training goes on exactly as without it.
-	void diagnoseValidation(long epoch) {
-		if (!fixedWindows() || opt.staticMode) return;
+	std::vector<Crop> diagnoseValidation(long epoch) {
+		if (!fixedWindows() || opt.staticMode) return {};
 		const std::string ts = torch.save(), ns = numpy.save();
 		const auto plan = planValidation(*ds, valIdx, opt.batchSize, opt.valPasses, windows.get(), torch, numpy);
 		torch.load(ts);
@@ -356,6 +390,15 @@ struct Run {
 			std::fprintf(stderr, "    %s ESR %.4g  combo %ld  start sample %ld  [%s]\n", labels[hits[k].tier].c_str(),
 			             hits[k].esr, hits[k].crop.combo, hits[k].crop.start, knobs.c_str());
 		}
+		std::vector<Crop> worst;
+		for (const Hit& h : hits) {
+			if (static_cast<long>(worst.size()) >= opt.learnFailures) break;
+			if (!(!std::isfinite(h.esr) || h.esr > 1.0)) break;
+			bool dup = false;
+			for (const Crop& c : worst) dup = dup || (c.combo == h.crop.combo && std::labs(c.start - h.crop.start) < ds->cropLen() / 8);
+			if (!dup) worst.push_back(h.crop);
+		}
+		return worst;
 	}
 
 	// --trace-weights: one CSV row per epoch. Per tier: the L2 norm of all weights, the largest |weight|, the distance moved
@@ -1012,6 +1055,10 @@ int train(Options options) {
 		if (run.stressOn()) {
 			stress = run.validateStress();
 			stressBad = run.stressCheck(stress, stressNonfinite);
+		}
+		if (!run.learned.empty()) {
+			for (int i : run.learnedCheck(stressNonfinite))
+				if (std::find(stressBad.begin(), stressBad.end(), i) == stressBad.end()) stressBad.push_back(i);
 		}
 		if (opt.hardCropFraction > 0 && opt.hardCropEvery > 0 && epoch % opt.hardCropEvery == 0 && !opt.staticMode) run.rescoreHardWindows(epoch);
 		const bool spikeBad = opt.rollbackSpikeSteps > 0 && run.epochSpikes >= opt.rollbackSpikeSteps;

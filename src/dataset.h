@@ -13,6 +13,8 @@
 
 namespace pnam {
 
+struct Crop { long combo, start; };
+
 class Dataset {
 public:
 	static constexpr int HOLDOUT_BLOCKS = 8;
@@ -40,6 +42,11 @@ public:
 	const std::vector<std::pair<long, long>>& holdoutBlocks() const { return holdout_; }
 	const std::vector<std::pair<long, long>>& trainGaps() const { return gaps_; }
 	long drawTrainStart(NumpyRng& rng) const;
+	// Pinned crops (combo, start) that a share `fraction` of the training crops are replaced by, each moved by up to
+	// +-crop/8 samples. The trainer fills them with the validation crops that failed. Off (and no RNG draw) when empty.
+	void setPinned(std::vector<Crop> crops, double fraction) { pinned_ = std::move(crops); pinnedFrac_ = pinned_.empty() ? 0 : fraction; }
+	const std::vector<Crop>& pinned() const { return pinned_; }
+	double pinnedFraction() const { return pinnedFrac_; }
 	// starts of the `count` loudest (input energy) non-overlapping crops, ascending: the data's own stress windows
 	std::vector<long> stressStarts(long count) const;
 	// Hard crops: `fraction` of the training crops start at one of `starts` (plus a jitter of up to crop/4), which the trainer
@@ -65,6 +72,8 @@ private:
 	std::vector<std::pair<long, long>> holdout_, gaps_;
 	std::vector<long> cum_;
 	std::vector<long> hard_;
+	std::vector<Crop> pinned_;
+	double pinnedFrac_ = 0;
 	double hardFrac_ = 0;
 	long hardHop_ = 1;
 	void buildHoldout(double frac, bool isStatic = false);
@@ -81,7 +90,6 @@ private:
 	std::map<std::pair<long, int>, long> cache_;
 };
 
-struct Crop { long combo, start; };
 // The crops of one training epoch (param_train's RandomSampler with replacement, then a crop draw per item), in order.
 std::vector<Crop> planTrainEpoch(const Dataset& ds, const std::vector<long>& trainIdx, long items, TorchRng& torch,
                                  NumpyRng& numpy, bool grid = false);

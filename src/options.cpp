@@ -140,6 +140,8 @@ Options parseOptions(const std::vector<std::string>& args) {
 	str("--dump-weights-dir", o.dumpWeightsDir);
 	str("--probe-weights", o.probeWeights);
 	str("--probe-layers", o.probeLayers);
+	lng("--learn-failures", o.learnFailures);
+	dbl("--learn-fraction", o.learnFraction);
 	lng("--hard-crop-combos", o.hardCropCombos);
 	lng("--cond-hidden", o.condHidden);
 	lng("--static-delay", o.staticDelay);
@@ -297,7 +299,7 @@ Json Options::toJson() const {
 	j.set("stress_val_windows", stressValWindows).set("stress_val_combos", stressValCombos).set("stress_factor", stressFactor);
 	j.set("step_skip_factor", stepSkipFactor).set("rollback_spike_steps", rollbackSpikeSteps);
 	j.set("snapshot_calm_epochs", snapshotCalmEpochs).set("snapshot_keep", snapshotKeep);
-	j.set("hard_crop_fraction", hardCropFraction).set("hard_crop_top", hardCropTop).set("dump_weights_dir", dumpWeightsDir).set("probe_weights", probeWeights).set("probe_layers", probeLayers).set("trace_weights", traceWeights).set("hard_crop_every", hardCropEvery).set("hard_crop_combos", hardCropCombos);
+	j.set("hard_crop_fraction", hardCropFraction).set("hard_crop_top", hardCropTop).set("dump_weights_dir", dumpWeightsDir).set("probe_weights", probeWeights).set("probe_layers", probeLayers).set("learn_failures", learnFailures).set("learn_fraction", learnFraction).set("trace_weights", traceWeights).set("hard_crop_every", hardCropEvery).set("hard_crop_combos", hardCropCombos);
 	j.set("max_rollbacks", maxRollbacks).set("knob_boost", boost).set("init_from", initFrom).set("freeze_tiers", f);
 	return j;
 }
@@ -318,6 +320,8 @@ std::string usageText() {
 	       "  --knob-boost NAME=mult,...  --per-tier-clip  --skip-nonfinite-grad\n"
 	       "  --dump-weights-dir DIR: write each epoch's weights (before the guard acts) to DIR/epoch_N.bin, raw float32, first tier\n"
 	       "  --probe-weights A.bin,B.bin: score the line from A to B and each layer of B swapped into A (and back), then exit\n"
+	       "  --learn-failures N (0=off)  --learn-fraction F (0.1): when validation diverges, keep its N worst crops (combination and\n"
+	       "    window); F of the training crops are then drawn from them, and their ESR is checked every epoch like the stress windows\n"
 	       "  --probe-layers 1,4,18: with --probe-weights, instead score those layers together and each of their tensors alone,\n"
 	       "    in both directions, then list the validation crops B fails\n"
 	       "  --trace-weights: per epoch, write the weight norms (total, per layer: conv, mix, 1x1, FiLM; encoder, head), the\n"
