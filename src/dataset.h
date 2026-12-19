@@ -42,6 +42,13 @@ public:
 	long drawTrainStart(NumpyRng& rng) const;
 	// starts of the `count` loudest (input energy) non-overlapping crops, ascending: the data's own stress windows
 	std::vector<long> stressStarts(long count) const;
+	// Hard crops: `fraction` of the training crops start at one of `starts` (plus a jitter of up to crop/4), which the trainer
+	// picks from the windows its model currently does worst on. Empty `starts` or fraction 0 switches it off
+	void setHardStarts(std::vector<long> starts, double fraction);
+	// starts every `hop` samples inside the training gaps, each with room for a crop and the jitter
+	std::vector<long> candidateStarts(long hop) const;
+	size_t hardCount() const { return hard_.size(); }
+	const std::vector<long>& hardStarts() const { return hard_; }
 	// non-overlapping crop starts tiling each gap between holdout blocks from its first sample (the official trainer's segments)
 	std::vector<long> gridStarts() const;
 	// copy one crop into slot e of the batch (zero-padded if the signal is shorter than the crop)
@@ -57,6 +64,9 @@ private:
 	size_t outRows_ = 0, outLen_ = 0;
 	std::vector<std::pair<long, long>> holdout_, gaps_;
 	std::vector<long> cum_;
+	std::vector<long> hard_;
+	double hardFrac_ = 0;
+	long hardHop_ = 1;
 	void buildHoldout(double frac, bool isStatic = false);
 };
 

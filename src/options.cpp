@@ -134,6 +134,10 @@ Options parseOptions(const std::vector<std::string>& args) {
 	lng("--rollback-spike-steps", o.rollbackSpikeSteps);
 	lng("--snapshot-calm-epochs", o.snapshotCalmEpochs);
 	lng("--snapshot-keep", o.snapshotKeep);
+	dbl("--hard-crop-fraction", o.hardCropFraction);
+	dbl("--hard-crop-top", o.hardCropTop);
+	lng("--hard-crop-every", o.hardCropEvery);
+	lng("--hard-crop-combos", o.hardCropCombos);
 	lng("--cond-hidden", o.condHidden);
 	lng("--static-delay", o.staticDelay);
 	dbl("--head-scale", o.headScale);
@@ -289,6 +293,7 @@ Json Options::toJson() const {
 	j.set("stress_val_windows", stressValWindows).set("stress_val_combos", stressValCombos).set("stress_factor", stressFactor);
 	j.set("step_skip_factor", stepSkipFactor).set("rollback_spike_steps", rollbackSpikeSteps);
 	j.set("snapshot_calm_epochs", snapshotCalmEpochs).set("snapshot_keep", snapshotKeep);
+	j.set("hard_crop_fraction", hardCropFraction).set("hard_crop_top", hardCropTop).set("hard_crop_every", hardCropEvery).set("hard_crop_combos", hardCropCombos);
 	j.set("max_rollbacks", maxRollbacks).set("knob_boost", boost).set("init_from", initFrom).set("freeze_tiers", f);
 	return j;
 }
@@ -314,6 +319,9 @@ std::string usageText() {
 	       "    snapshots and counts as divergence for the rollback guard (log: <log-csv stem>_stress.csv)\n"
 	       "  --step-skip-factor K (0=off): skip an update whose loss is above K x the running median of recent steps\n"
 	       "  --rollback-spike-steps N (0=off): an epoch with >= N such spiked steps counts as diverged (needs the factor)\n"
+	       "  --hard-crop-fraction F (0=off)  --hard-crop-top T (0.05)  --hard-crop-every N (10)  --hard-crop-combos M (16):\n"
+	       "    every N epochs score a grid of training windows by the model's own ESR on M combinations, and start F of the\n"
+	       "    training crops inside the worst T of them (hard-example mining; nothing is assumed about the excitation)\n"
 	       "  --snapshot-calm-epochs N (0)  --snapshot-keep K (1): snapshot only after N spike-free epochs; keep K, and a repeat\n"
 	       "    divergence steps back to the next older one\n"
 	       "  --device cpu|auto|vulkan (vulkan: build with -DPNAM_GPU=ON)  --amp off  (only these values)\n"

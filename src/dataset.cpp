@@ -247,7 +247,25 @@ std::vector<long> Dataset::stressStarts(long count) const {
 	return picked;
 }
 
+void Dataset::setHardStarts(std::vector<long> starts, double fraction) {
+	hard_ = std::move(starts);
+	std::sort(hard_.begin(), hard_.end());
+	hardHop_ = std::max(1L, crop_ / 4);
+	hardFrac_ = hard_.empty() ? 0 : std::min(1.0, std::max(0.0, fraction));
+}
+
+std::vector<long> Dataset::candidateStarts(long hop) const {
+	std::vector<long> out;
+	hop = std::max(1L, hop);
+	const long jitter = std::max(1L, crop_ / 4);
+	for (const auto& g : gaps_)
+		for (long s = g.first; s + crop_ + jitter <= g.second; s += hop) out.push_back(s);
+	return out;
+}
+
 long Dataset::drawTrainStart(NumpyRng& rng) const {
+	if (hardFrac_ > 0 && !hard_.empty() && rng.randint(1000000u) < static_cast<uint32_t>(hardFrac_ * 1e6))
+		return hard_[rng.randint(static_cast<uint32_t>(hard_.size()))] + static_cast<long>(rng.randint(static_cast<uint32_t>(hardHop_)));
 	const long r = rng.randint(static_cast<uint32_t>(cum_.back()));
 	const size_t g = std::upper_bound(cum_.begin(), cum_.end(), r) - cum_.begin();
 	return gaps_[g].first + r - (g ? cum_[g - 1] : 0);

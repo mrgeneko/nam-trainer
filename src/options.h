@@ -45,6 +45,8 @@ struct Options {
 	double stressFactor = 5;                         // stress ESR beyond this x its best (or non-finite) = unhealthy
 	double stepSkipFactor = 0;                       // skip an update whose loss is above this x the running median
 	long rollbackSpikeSteps = 0;                     // an epoch with this many spiked steps counts as diverged
+	double hardCropFraction = 0, hardCropTop = 0.05;  // this share of training crops starts in the hardest `top` windows
+	long hardCropEvery = 10, hardCropCombos = 16;     // re-pick them every N epochs, scored on M combinations
 	long snapshotCalmEpochs = 0, snapshotKeep = 1;   // snapshot only after N spike-free epochs; keep this many
 	std::vector<std::pair<std::string, double>> knobBoost;
 	std::string initFrom;

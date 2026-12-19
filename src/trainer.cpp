@@ -322,13 +322,26 @@ struct Run {
 		struct Hit { double esr; Crop crop; int tier; };
 		std::vector<Hit> hits;
 		const Weights w = effective();
-		for (const auto& batch : plan)
+		// each crop is evaluated alone, then scored as validate() scores it: its squared error over the larger of its own
+		// target energy and loss.floor x the mean target energy of the validation batch it belongs to (so a near-silent
+		// target does not read as a failure)
+		struct One { Crop crop; double energy; std::vector<double> num; };
+		for (const auto& batch : plan) {
+			std::vector<One> ones;
+			double meanE = 0;
 			for (const Crop& c : batch) {
 				Batch vb = makeBatch(&c, 1);
 				vb.meanEnergy = meanTargetEnergy(vb, loss);
 				const EvalResult r = engine->evaluate(w, vb, loss);
-				for (int i = 0; i < nt; i++) hits.push_back({r.esr[i], c, i});
+				ones.push_back({c, r.energy, r.num});
+				meanE += r.energy;
 			}
+			if (ones.empty()) continue;
+			meanE /= static_cast<double>(ones.size());
+			for (const One& o : ones)
+				for (int i = 0; i < nt; i++)
+					hits.push_back({o.num[i] / std::max(o.energy, static_cast<double>(loss.floor) * meanE + 1e-12), o.crop, i});
+		}
 		std::sort(hits.begin(), hits.end(), [](const Hit& a, const Hit& b) {
 			const bool fa = std::isfinite(a.esr), fb = std::isfinite(b.esr);
 			if (fa != fb) return !fa;
@@ -343,6 +356,42 @@ struct Run {
 			std::fprintf(stderr, "    %s ESR %.4g  combo %ld  start sample %ld  [%s]\n", labels[hits[k].tier].c_str(),
 			             hits[k].esr, hits[k].crop.combo, hits[k].crop.start, knobs.c_str());
 		}
+	}
+
+	// Hard-example mining: score a grid of training windows by the model's own ESR on a seeded sample of combinations (one
+	// batch per window, so the batch ESR is that window's mean over the combinations), then make the worst few percent
+	// the hard windows that a share of the training crops start in. A non-finite ESR ranks first.
+	void rescoreHardWindows(long epoch) {
+		const long hop = std::max(1L, ds->cropLen() / 2);
+		const auto starts = ds->candidateStarts(hop);
+		if (starts.empty()) return;
+		std::vector<long> combos(static_cast<size_t>(ds->numCombos()));
+		for (size_t i = 0; i < combos.size(); i++) combos[i] = static_cast<long>(i);
+		std::mt19937_64 srng(static_cast<uint64_t>(opt.seed) ^ 0x4a2dULL);
+		std::shuffle(combos.begin(), combos.end(), srng);
+		combos.resize(static_cast<size_t>(std::min<long>(std::max(1L, opt.hardCropCombos), ds->numCombos())));
+		const Weights w = effective();
+		std::vector<std::pair<double, long>> scored;
+		for (long s : starts) {
+			std::vector<Crop> crops;
+			for (long c : combos) crops.push_back({c, s});
+			Batch vb = makeBatch(crops.data(), static_cast<int>(crops.size()));
+			vb.meanEnergy = meanTargetEnergy(vb, loss);
+			const EvalResult r = engine->evaluate(w, vb, loss);
+			double worst = 0;
+			for (int i = 0; i < nt; i++) worst = std::max(worst, std::isfinite(r.esr[i]) ? r.esr[i] : INF);
+			scored.emplace_back(worst, s);
+		}
+		std::stable_sort(scored.begin(), scored.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+		const size_t keep = std::max<size_t>(1, static_cast<size_t>(std::ceil(static_cast<double>(scored.size()) * std::min(1.0, std::max(opt.hardCropTop, 0.0)))));
+		std::vector<long> hard;
+		for (size_t i = 0; i < keep; i++) hard.push_back(scored[i].second);
+		ds->setHardStarts(hard, opt.hardCropFraction);
+		std::string where;
+		for (size_t i = 0; i < std::min<size_t>(4, keep); i++)
+			where += (i ? ", " : "") + std::to_string(scored[i].second) + " (ESR " + format("%.3g", scored[i].first) + ")";
+		std::fprintf(stderr, "  [hard] epoch %ld: scored %zu windows on %zu combos; %.0f%% of the crops now start in the worst %zu; worst: %s\n",
+		             epoch, starts.size(), combos.size(), opt.hardCropFraction * 100, keep, where.c_str());
 	}
 
 	// ESR per tier on the stress windows (mean over batches), the weights as validate() uses them
@@ -783,6 +832,7 @@ int train(Options options) {
 			stress = run.validateStress();
 			stressBad = run.stressCheck(stress, stressNonfinite);
 		}
+		if (opt.hardCropFraction > 0 && opt.hardCropEvery > 0 && epoch % opt.hardCropEvery == 0 && !opt.staticMode) run.rescoreHardWindows(epoch);
 		const bool spikeBad = opt.rollbackSpikeSteps > 0 && run.epochSpikes >= opt.rollbackSpikeSteps;
 		run.calmStreak = run.epochSpikes == 0 ? run.calmStreak + 1 : 0;
 		if (run.guard.enabled()) run.guardEpoch(epoch, esr, stress, stressBad, stressNonfinite, spikeBad);
