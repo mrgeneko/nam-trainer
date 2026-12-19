@@ -270,6 +270,7 @@ struct Run {
 		}
 		if (spikeBad)
 			why += (why.empty() ? "" : ", ") + std::to_string(epochSpikes) + " spiked steps";
+		if (!guard.diverged(esr, bestEsr).empty()) diagnoseValidation(epoch);
 		if (trigger && guard.canRollback() && !snapshots.empty()) {
 			if (snapshots.size() > 1 && snapshots.back().epoch == lastRestored) {
 				std::fprintf(stderr, "  [rollback] the epoch-%ld snapshot diverged again; stepping back to epoch %ld\n",
@@ -306,6 +307,41 @@ struct Run {
 				std::fprintf(stderr, "  [rollback] epoch %ld: %ld clean epochs; learning rate restored by x%g (%ld cut(s) left)\n",
 				             epoch, guard.recoverAfter, 1 / guard.lrScale, guard.cuts);
 			}
+		}
+	}
+
+	// After a validation divergence: score every validation crop alone and name the worst ones (combo, knob values, start),
+	// so the failing region is known instead of a batch mean. Only for fixed validation windows (random ones would draw from
+	// the numpy stream); the RNG streams are put back, so training goes on exactly as without it.
+	void diagnoseValidation(long epoch) {
+		if (!fixedWindows() || opt.staticMode) return;
+		const std::string ts = torch.save(), ns = numpy.save();
+		const auto plan = planValidation(*ds, valIdx, opt.batchSize, opt.valPasses, windows.get(), torch, numpy);
+		torch.load(ts);
+		numpy.load(ns);
+		struct Hit { double esr; Crop crop; int tier; };
+		std::vector<Hit> hits;
+		const Weights w = effective();
+		for (const auto& batch : plan)
+			for (const Crop& c : batch) {
+				Batch vb = makeBatch(&c, 1);
+				vb.meanEnergy = meanTargetEnergy(vb, loss);
+				const EvalResult r = engine->evaluate(w, vb, loss);
+				for (int i = 0; i < nt; i++) hits.push_back({r.esr[i], c, i});
+			}
+		std::sort(hits.begin(), hits.end(), [](const Hit& a, const Hit& b) {
+			const bool fa = std::isfinite(a.esr), fb = std::isfinite(b.esr);
+			if (fa != fb) return !fa;
+			return a.esr > b.esr;
+		});
+		std::fprintf(stderr, "  [diagnose] epoch %ld: worst validation crops (of %zu scored one at a time):\n", epoch, hits.size());
+		for (size_t k = 0; k < hits.size() && k < 8; k++) {
+			std::string knobs;
+			const auto v = ds->knobValues(hits[k].crop.combo);
+			for (size_t p = 0; p < v.size(); p++)
+				knobs += (p ? " " : "") + ds->paramNames[p] + "=" + format("%.3f", v[p]);
+			std::fprintf(stderr, "    %s ESR %.4g  combo %ld  start sample %ld  [%s]\n", labels[hits[k].tier].c_str(),
+			             hits[k].esr, hits[k].crop.combo, hits[k].crop.start, knobs.c_str());
 		}
 	}
 
