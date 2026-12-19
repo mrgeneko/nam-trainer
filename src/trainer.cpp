@@ -111,6 +111,7 @@ struct Run {
 	std::vector<Spectral> spectral;
 	std::vector<double> bestEsr;
 	std::vector<Weights> bestState; // the weights every tier ran on at tier i's best epoch
+	std::deque<std::pair<long, Weights>> fullBests; // the last --export-gate-keep new bests of the full tier (epoch, weights), for the export gate
 	DivergenceGuard guard;
 	long skippedSteps = 0;
 	struct Snapshot {
@@ -365,19 +366,20 @@ struct Run {
 			recentLoss.clear();
 			for (double& lr : adam.lr) lr *= guard.lrScale;
 			std::fprintf(stderr, "  [rollback %ld/%ld] epoch %ld: %s; restored the epoch-%ld weights, lr x%g\n",
-			             guard.rollbacks, guard.maxRollbacks, epoch, why.c_str(), back, guard.lrScale);
-			logEvent(epoch, guard.rollbacks >= guard.maxRollbacks ? "rollback_last" : "rollback", esr, stress, back,
+			             guard.used(), guard.maxRollbacks, epoch, why.c_str(), back, guard.lrScale);
+			logEvent(epoch, guard.used() >= guard.maxRollbacks ? "rollback_last" : "rollback", esr, stress, back,
 			         why + "; lr x" + format("%g", guard.lrScale) + "; " + std::to_string(snapshots.size()) + " snapshot(s) held");
 		} else if (trigger) {
-			logEvent(epoch, guard.rollbacks >= guard.maxRollbacks ? "no_rollback_left" : "no_snapshot", esr, stress, -1,
+			logEvent(epoch, guard.used() >= guard.maxRollbacks ? "no_rollback_left" : "no_snapshot", esr, stress, -1,
 			         (stressBad.empty() && !spikeBad ? names : why) + "; training continues without the guard acting");
 			std::fprintf(stderr, "  [rollback] epoch %ld: %s diverged but no rollback is left (snapshot %s, used %ld/%ld)\n",
 			             epoch, (stressBad.empty() && !spikeBad ? names : why).c_str(), guard.snapEpoch >= 0 ? "True" : "False",
-			             guard.rollbacks, guard.maxRollbacks);
+			             guard.used(), guard.maxRollbacks);
 		} else if (!bad.empty() || spikeBad) {
 			std::fprintf(stderr, "  [rollback] epoch %ld: %s beyond %gx best (%ld/%ld epochs); waiting\n", epoch,
 			             (stressBad.empty() && !spikeBad ? names : why).c_str(), guard.factor, guard.badStreak, guard.patience);
 		} else {
+			guard.calmEpoch();
 			if (guard.wantSnapshot(epoch, esr, bestEsr, calmStreak >= opt.snapshotCalmEpochs)) {
 				snapshots.push_back({epoch, model, adam, spectral});
 				logEvent(epoch, "snapshot", esr, stress, epoch, std::to_string(snapshots.size()) + " held");
@@ -781,6 +783,7 @@ int train(Options options) {
 	run.guard.lrScale = opt.rollbackLrScale;
 	run.guard.every = opt.rollbackEvery;
 	run.guard.maxRollbacks = opt.maxRollbacks;
+	run.guard.resetAfter = opt.rollbackResetEpochs;
 	run.guard.patience = std::max(1L, opt.rollbackPatience);
 	run.guard.recoverAfter = opt.rollbackLrRecover;
 
@@ -1138,6 +1141,10 @@ int train(Options options) {
 			}
 			run.bestEsr[i] = esr[i];
 			run.bestState[i] = run.effective();
+			if (i == full && opt.exportGateFactor > 0) {
+				run.fullBests.emplace_back(epoch, run.bestState[i]);
+				while (static_cast<long>(run.fullBests.size()) > std::max(1L, opt.exportGateKeep)) run.fullBests.pop_front();
+			}
 			isNew[i] = 1;
 			anyNew = true;
 			if (!opt.checkpointDir.empty()) {
@@ -1268,6 +1275,38 @@ int train(Options options) {
 		std::fprintf(stderr, "  Composed best-of-every-tier container\n");
 	}
 
+	// Export gate: validation cannot see a few combinations that run away (Dumble probes 3, 4 and 6 each exported a best with
+	// 9 combinations above ESR 10 and a validation ESR of 0.03), so score the newest bests per combination and export the
+	// newest with none above factor x the median ESR (or non-finite); with none passing, the one with the fewest.
+	if (opt.exportGateFactor > 0 && !opt.staticMode && !run.fullBests.empty()) {
+		std::fprintf(stderr, "\nExport gate: per-combination ESR of the last %zu best(s), pass = none above %gx the median ...\n",
+		             run.fullBests.size(), opt.exportGateFactor);
+		long pick = -1, pickBad = std::numeric_limits<long>::max();
+		for (long k = static_cast<long>(run.fullBests.size()) - 1; k >= 0; k--) {
+			const auto& [ep, w] = run.fullBests[k];
+			std::vector<double> esr = perComboEsr(*run.engine, full, w[full], ds);
+			std::vector<double> fin;
+			for (double e : esr) if (std::isfinite(e)) fin.push_back(e);
+			std::sort(fin.begin(), fin.end());
+			const double med = fin.empty() ? 0.0 : fin[fin.size() / 2];
+			long bad = static_cast<long>(esr.size() - fin.size());
+			for (double e : fin) if (e > opt.exportGateFactor * med) bad++;
+			std::fprintf(stderr, "  best of epoch %ld: median ESR %.4g, max %.4g, %ld combination(s) beyond the gate -> %s\n",
+			             ep, med, fin.empty() ? 0.0 : fin.back(), bad, bad == 0 ? "PASS" : "fail");
+			run.logEvent(ep, bad == 0 ? "export_gate_pass" : "export_gate_fail", {}, {}, -1,
+			             "median " + format("%.4g", med) + "; " + std::to_string(bad) + " beyond " + format("%g", opt.exportGateFactor) + "x");
+			if (bad < pickBad) { pickBad = bad; pick = k; }
+			if (bad == 0) break;
+		}
+		if (pick >= 0) {
+			final[full] = run.fullBests[pick].second[full];
+			if (pickBad == 0)
+				std::fprintf(stderr, "  Exporting the epoch-%ld best (passes the gate)\n", run.fullBests[pick].first);
+			else
+				std::fprintf(stderr, "WARNING: no recent best passes the export gate; exporting the epoch-%ld best, which has the "
+				                     "fewest (%ld) combinations beyond it\n", run.fullBests[pick].first, pickBad);
+		}
+	}
 	if (!opt.skipParamSensitivity && !opt.staticMode) {
 		std::fprintf(stderr, "\nParameter sensitivity check ...\n");
 		const std::vector<float> clip(ds.input.begin(), ds.input.begin() + std::min<size_t>(ds.input.size(), 48000));

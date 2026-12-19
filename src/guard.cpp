@@ -40,6 +40,7 @@ bool DivergenceGuard::shouldRollback(const std::vector<double>& esr, const std::
 		return false;
 	}
 	cleanEpochs = 0;
+	healthyRun = 0;
 	badStreak++;
 	if (immediate) return true;
 	for (int i : bad)
@@ -55,8 +56,14 @@ bool DivergenceGuard::recoverLr() {
 	return true;
 }
 
+void DivergenceGuard::calmEpoch() {
+	if (resetAfter > 0 && recent > 0 && ++healthyRun >= resetAfter) recent = healthyRun = 0;
+}
+
 void DivergenceGuard::rolledBack() {
 	rollbacks++;
+	recent++;
+	healthyRun = 0;
 	cuts++;
 	badStreak = cleanEpochs = 0;
 }

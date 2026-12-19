@@ -51,6 +51,9 @@ struct Options {
 	double learnFraction = 0.1;  // share of the training crops replaced by them  // --dump-weights-dir DIR; --probe-weights A.bin,B.bin
 	long hardCropEvery = 10, hardCropCombos = 16;     // re-pick them every N epochs, scored on M combinations
 	long snapshotCalmEpochs = 0, snapshotKeep = 1;   // snapshot only after N spike-free epochs; keep this many
+	long rollbackResetEpochs = 0;   // >0: the rollback budget counts rollbacks since the last N healthy epochs, not the run's total
+	double exportGateFactor = 0;    // >0: export the newest best whose per-combination ESR has none above factor x the median
+	long exportGateKeep = 8;        // ... choosing among this many most recent bests
 	std::vector<std::pair<std::string, double>> knobBoost;
 	std::string initFrom;
 	std::vector<std::string> freezeTiers;

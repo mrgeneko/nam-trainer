@@ -32,6 +32,7 @@
 #include "dataset.h"
 #include "engine.h"
 #include "export.h"
+#include "guard.h"
 #include "init.h"
 #include "options.h"
 #include "optim.h"
@@ -799,6 +800,24 @@ static void testFeatureRuns() {
 	}
 }
 
+// Rollback budget: with --rollback-reset-epochs N the budget is the rollbacks since the last N healthy epochs, so a run that
+// recovers between divergences gets it back; without it the budget is the run's total.
+static void testGuardBudget() {
+	for (long reset : {0L, 3L}) {
+		DivergenceGuard g;
+		g.factor = 5; g.maxRollbacks = 2; g.patience = 1; g.snapEpoch = 0; g.resetAfter = reset;
+		const std::vector<double> best = {0.05}, bad = {1.0}, good = {0.05};
+		std::vector<int> b;
+		auto diverge = [&] { const bool r = g.shouldRollback(bad, best, b); if (r && g.canRollback()) g.rolledBack(); return r; };
+		diverge(); diverge();                                      // two rollbacks: the budget of 2 is spent
+		check(!g.canRollback(), reset ? "reset: spent after 2 rollbacks" : "total: spent after 2 rollbacks", g.used(), 2);
+		for (int e = 0; e < 3; e++) { g.shouldRollback(good, best, b); g.calmEpoch(); }   // three healthy epochs
+		check(g.canRollback() == (reset > 0), reset ? "reset: budget back after 3 healthy epochs" : "total: no budget back",
+		      g.used(), 2);
+		check(g.rollbacks == 2, "total count kept for the logs", g.rollbacks, 2);
+	}
+}
+
 static void testAlign() {
 	uint32_t seed = 7;
 	const auto noise = [&](size_t n) {
@@ -837,7 +856,7 @@ int main(int argc, char** argv) {
 	    {"features", testFeatures}, {"reports", testReports}, {"feature_runs", testFeatureRuns},
 	    {"optim", testOptim}, {"schedule", testSchedule},   {"sampling", testSampling},
 	    {"export", testExport}, {"runs", testRuns},         {"resume", testResume}, {"resume-exp", testResumeExponential}, {"options", testOptions},
-	    {"align", testAlign}};
+	    {"align", testAlign}, {"guard", testGuardBudget}};
 	try {
 		const auto g = groups.find(group);
 		if (g == groups.end()) throw std::runtime_error("unknown group " + group);

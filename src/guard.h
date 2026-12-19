@@ -10,6 +10,10 @@ struct DivergenceGuard {
 	double factor = 0, lrScale = 0.5;
 	long every = 25, maxRollbacks = 5, patience = 1, recoverAfter = 0;
 	long snapEpoch = -1, rollbacks = 0, badStreak = 0, cuts = 0, cleanEpochs = 0; // snapEpoch -1: no snapshot
+	// resetAfter > 0: the budget is the rollbacks since the last `resetAfter` consecutive healthy epochs (`recent`), so a run
+	// that recovers gets its budget back; 0: the budget is the run's total, as before
+	long resetAfter = 0, recent = 0, healthyRun = 0;
+	void calmEpoch(); // once per epoch in which nothing was bad
 
 	bool enabled() const { return factor > 0; }
 	// indices of tiers whose ESR is non-finite or above factor x their best
@@ -24,7 +28,8 @@ struct DivergenceGuard {
 	                    const std::vector<int>& extra = {}, bool immediate = false, bool spikeBad = false);
 	// once per epoch when nothing diverged: true = multiply the learning rates by 1 / lrScale
 	bool recoverLr();
-	bool canRollback() const { return enabled() && snapEpoch >= 0 && rollbacks < maxRollbacks; }
+	bool canRollback() const { return enabled() && snapEpoch >= 0 && used() < maxRollbacks; }
+	long used() const { return resetAfter > 0 ? recent : rollbacks; }
 	void rolledBack(); // caller restores the snapshot and multiplies the learning rates by lrScale
 };
 
