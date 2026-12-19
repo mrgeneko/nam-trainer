@@ -5,3 +5,11 @@ build*/
 *.npy
 .DS_Store
 __pycache__/
+
+# build leftovers from the GPU port experiments in gpu/ (sources there are tracked; src/gpu_shaders/*.spv are not affected)
+/gpu/*.o
+/gpu/*.out
+/gpu/*.spv
+/gpu/*_test
+/gpu/diag
+/gpu/diag2
