@@ -417,6 +417,57 @@ struct Run {
 		f.flush();
 	}
 
+	// --probe-weights: validation and stress ESR along the line A -> B, and with one layer's tensors taken from B (or A)
+	void probe(const std::string& spec) {
+		const size_t comma = spec.find(',');
+		if (comma == std::string::npos) throw std::runtime_error("--probe-weights wants A.bin,B.bin");
+		auto read = [&](const std::string& p) {
+			std::ifstream f(p, std::ios::binary);
+			if (!f) throw std::runtime_error("cannot read " + p);
+			std::vector<float> v(model[0].size());
+			f.read(reinterpret_cast<char*>(v.data()), static_cast<std::streamsize>(v.size() * sizeof(float)));
+			if (!f) throw std::runtime_error(p + ": wrong size for this model");
+			return v;
+		};
+		const std::vector<float> A = read(spec.substr(0, comma)), B = read(spec.substr(comma + 1));
+		const Layout& L = layouts[0];
+		const std::string ts = torch.save(), ns = numpy.save();
+		auto score = [&](const std::vector<float>& w, const std::string& label) {
+			model[0] = w;
+			torch.load(ts);
+			numpy.load(ns);
+			const auto [vl, esr] = validate();
+			const std::vector<double> st = stressOn() ? validateStress() : std::vector<double>(nt, 0.0);
+			std::printf("%-26s val ESR %.5g   stress ESR %.5g\n", label.c_str(), esr[0], st[0]);
+			std::fflush(stdout);
+		};
+		std::vector<float> w(A.size());
+		for (int k = 0; k <= 10; k++) {
+			const float t = static_cast<float>(k) / 10.f;
+			for (size_t i = 0; i < w.size(); i++) w[i] = A[i] + t * (B[i] - A[i]);
+			score(w, "line t=" + format("%.1f", t));
+		}
+		// tensors() is the export order: encoder (4 if any), rech, then 7 per layer, then the head
+		const auto tens = L.tensors();
+		const size_t first = L.H ? 5 : 1;
+		auto swap = [&](const std::vector<float>& from, const std::vector<float>& into, size_t lo, size_t hi) {
+			std::vector<float> o = into;
+			for (size_t i = lo; i < hi; i++) o[i] = from[i];
+			return o;
+		};
+		for (int dir = 0; dir < 2; dir++) {
+			const auto& from = dir ? A : B;
+			const auto& into = dir ? B : A;
+			for (int l = 0; l < NL; l++) {
+				const size_t lo = tens[first + 7 * l].first;
+				const auto& last = tens[first + 7 * l + 6];
+				score(swap(from, into, lo, last.first + last.second), std::string(dir ? "B with A's layer " : "A with B's layer ") + std::to_string(l));
+			}
+			if (L.H) score(swap(from, into, tens[0].first, tens[3].first + tens[3].second), dir ? "B with A's encoder" : "A with B's encoder");
+			score(swap(from, into, tens[first + 7 * NL].first, A.size()), dir ? "B with A's head" : "A with B's head");
+		}
+	}
+
 	// Hard-example mining: score a grid of training windows by the model's own ESR on a seeded sample of combinations (one
 	// batch per window, so the batch ESR is that window's mean over the combinations), then make the worst few percent
 	// the hard windows that a share of the training crops start in. A non-finite ESR ranks first.
@@ -887,6 +938,12 @@ int train(Options options) {
 		if (header) run.traceHeader(traceLog);
 	}
 
+	if (!opt.probeWeights.empty()) {
+		run.probe(opt.probeWeights);
+		return 0;
+	}
+	if (!opt.dumpWeightsDir.empty()) fs::create_directories(opt.dumpWeightsDir);
+
 	const auto t0 = std::chrono::steady_clock::now();
 	long epoch = startEpoch - 1, completed = 0, staleCycles = 0, staleEpochs = 0;
 	bool cycleImproved = false, autoStop = false, stopped = false;
@@ -901,6 +958,10 @@ int train(Options options) {
 		const double secPerStep =
 		    std::chrono::duration<double>(std::chrono::steady_clock::now() - epochStart).count() / opt.stepsPerEpoch;
 		const auto [valLoss, esr] = run.validate();
+		if (!opt.dumpWeightsDir.empty()) {
+			std::ofstream wf((fs::path(opt.dumpWeightsDir) / ("epoch_" + std::to_string(epoch) + ".bin")).string(), std::ios::binary);
+			wf.write(reinterpret_cast<const char*>(run.model[0].data()), static_cast<std::streamsize>(run.model[0].size() * sizeof(float)));
+		}
 		run.sched.step(run.adam);
 		const long nominal = run.sched.tI;
 		const long early = openEnded ? run.sched.earlyRestartAtFloor(run.adam, opt.restartLrFloor) : 0;
