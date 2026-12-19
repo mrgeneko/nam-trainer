@@ -45,6 +45,12 @@ layout(push_constant) uniform P {
     uint xno;
 } p;
 
+// `precise` on the FiLM epilogue (below) propagates backwards through everything that feeds it, so without this hand-off
+// every multiply-add of the convolution would also be NoContraction (two operations each: the whole step takes 1.7x as long on MoltenVK). Going
+// through an out parameter ends the propagation: only the epilogue (h, v) stays uncontracted, as mixin_film_bwd.comp
+// and skip_sum.comp recompute it from the stored hpre, and the convolution may use fma.
+void pass1(in float x, out float y) { y = x; }
+
 void main() {
     uint t = gl_GlobalInvocationID.x;
     if (t >= p.n) return;
@@ -81,7 +87,9 @@ void main() {
     uint o = base + t * CS;
     float hv[CS], av[CS];
     for (uint i = 0; i < CS; i++) {
-        float h = acc[i] + mix[i] * iv;
+        float ac;
+        pass1(acc[i], ac);
+        float h = ac + mix[i] * iv;
         hv[i] = h;
         h = rnd(h);
         precise float v = h * gm[baseF + i] + bt[baseF + i]; // as mixin_film_bwd.comp recomputes it

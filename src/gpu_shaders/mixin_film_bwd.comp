@@ -78,11 +78,23 @@ void main() {
     if (live) {
         const float g0 = gm[baseF + i0], b0 = bt[baseF + i0];
         const float g1 = two ? gm[baseF + i1] : 0.0, b1 = two ? bt[baseF + i1] : 0.0;
+        // the next row's streamed loads are issued before this row's arithmetic (their latency overlaps it)
+        vec2 nda = vec2(0.0), ndx = vec2(0.0), nhp = vec2(0.0);
+        float nin = 0.0;
+#define PREF(rr) { const uint t_ = c0 + (rr), idx_ = base + t_ * C + i0; \
+            nda = two ? LD2(ds, idx_ + p.dso) : vec2(LD(ds, idx_ + p.dso), 0.0); \
+            if (mixin) ndx = two ? LD2(dx, idx_) : vec2(LD(dx, idx_), 0.0); \
+            nhp = two ? LD2(hpre, idx_) : vec2(LD(hpre, idx_), 0.0); \
+            nin = inp[baseF + t_]; }
+        if (lid / CP < rows) PREF(lid / CP)
         for (uint r = lid / CP; r < rows; r += R) {
             const uint t = c0 + r, row = base + t * C, idx = row + i0;
-            vec2 da = two ? LD2(ds, idx + p.dso) : vec2(LD(ds, idx + p.dso), 0.0);
+            vec2 da = nda;
+            const vec2 cdx = ndx, hp = nhp;
+            const float xin = nin;
+            if (r + R < rows) PREF(r + R)
             if (mixin) {
-                const vec2 dxv = two ? LD2(dx, idx) : vec2(LD(dx, idx), 0.0);
+                const vec2 dxv = cdx;
                 s[0] += dxv.x;
                 s[1] += dxv.y;
                 if (HALF != 0u) { // (C is even)
@@ -99,7 +111,6 @@ void main() {
                     }
                 }
             }
-            const vec2 hp = two ? LD2(hpre, idx) : vec2(LD(hpre, idx), 0.0);
             precise float z0 = hp.x * g0 + b0;
             precise float z1 = hp.y * g1 + b1;
             if (mixin && MW != 0u) { // a = leaky(z) (conv_film_fwd's stored a); outer product with the whole dx row
@@ -112,7 +123,6 @@ void main() {
             }
             const vec2 v = vec2(da.x * (z0 < 0.0 ? 0.01 : 1.0), da.y * (z1 < 0.0 ? 0.01 : 1.0));
             const vec2 d = vec2(v.x * g0, v.y * g1);
-            const float xin = inp[baseF + t];
             if (two) ST2(dh, idx, d) else dh[idx] = floatBitsToUint(d.x);
             s[2] += v.x * hp.x;
             s[3] += v.y * hp.y;
