@@ -36,7 +36,7 @@ struct Options {
 	std::vector<int> widths = {8}; // sorted, unique; default one width-8 tier
 	std::vector<std::string> tierLabels() const; // param_train's: lite, w<N>..., full
 	long condHidden = -1; // -1 = auto: defaultCondHidden(numParams), resolved once the dataset is loaded
-	bool perTierClip = false, skipNonfiniteGrad = false, spectralNorm = false;
+	bool perTierClip = false, skipNonfiniteGrad = false, spectralNorm = false, traceWeights = false;
 	bool skipParamSensitivity = false, skipPerComboEsr = false;
 	double rollbackFactor = 0, rollbackLrScale = 0.5;
 	long rollbackEvery = 25, rollbackPatience = 1, rollbackLrRecover = 0, maxRollbacks = 5;

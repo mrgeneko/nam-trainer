@@ -169,6 +169,7 @@ Options parseOptions(const std::vector<std::string>& args) {
 	flags["--static"] = [&] { o.staticMode = true; };
 	flags["--per-tier-clip"] = [&] { o.perTierClip = true; };
 	flags["--skip-nonfinite-grad"] = [&] { o.skipNonfiniteGrad = true; };
+	flags["--trace-weights"] = [&] { o.traceWeights = true; };
 	flags["--spectral-norm"] = [&] { o.spectralNorm = true; };
 	flags["--fixed-val-windows"] = [&] { o.fixedValWindows = true; };
 	flags["--grid-sampling"] = [&] { o.gridSampling = true; };
@@ -293,7 +294,7 @@ Json Options::toJson() const {
 	j.set("stress_val_windows", stressValWindows).set("stress_val_combos", stressValCombos).set("stress_factor", stressFactor);
 	j.set("step_skip_factor", stepSkipFactor).set("rollback_spike_steps", rollbackSpikeSteps);
 	j.set("snapshot_calm_epochs", snapshotCalmEpochs).set("snapshot_keep", snapshotKeep);
-	j.set("hard_crop_fraction", hardCropFraction).set("hard_crop_top", hardCropTop).set("hard_crop_every", hardCropEvery).set("hard_crop_combos", hardCropCombos);
+	j.set("hard_crop_fraction", hardCropFraction).set("hard_crop_top", hardCropTop).set("trace_weights", traceWeights).set("hard_crop_every", hardCropEvery).set("hard_crop_combos", hardCropCombos);
 	j.set("max_rollbacks", maxRollbacks).set("knob_boost", boost).set("init_from", initFrom).set("freeze_tiers", f);
 	return j;
 }
@@ -312,6 +313,8 @@ std::string usageText() {
 	       "  --[no-]mmap  --modeled-by NAME\n"
 	       "  --widths LIST (8; each 1..32)  --cond-hidden N (auto: 8 for 3+ knobs, else 0)  --spectral-norm  --init-from CKPT  --freeze-tiers LIST\n"
 	       "  --knob-boost NAME=mult,...  --per-tier-clip  --skip-nonfinite-grad\n"
+	       "  --trace-weights: per epoch, write the weight norms (total, per layer: conv, mix, 1x1, FiLM; encoder, head), the\n"
+	       "    largest |weight| and the distance moved since the last epoch to <log-csv stem>_weights.csv\n"
 	       "  --rollback-factor (0=off) --rollback-lr-scale (0.5) --rollback-every (25) --rollback-patience (1)\n"
 	       "  --rollback-lr-recover (0)  --max-rollbacks (5)  --skip-param-sensitivity  --skip-per-combo-esr\n"
 	       "  --stress-val-windows N (0=off)  --stress-val-combos M (32)  --stress-factor (5): also validate on the N loudest\n"

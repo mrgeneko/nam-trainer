@@ -358,6 +358,65 @@ struct Run {
 		}
 	}
 
+	// --trace-weights: one CSV row per epoch. Per tier: the L2 norm of all weights, the largest |weight|, the distance moved
+	// since the previous row, the FiLM share of both, the encoder and head norms, then per layer the norms of conv, mix, 1x1
+	// and FiLM. Written after the epoch's guard step, so a rollback shows as the weights jumping back.
+	std::vector<std::vector<float>> tracePrev;
+	static double l2(const float* p, size_t n) {
+		double s = 0;
+		for (size_t i = 0; i < n; i++) s += static_cast<double>(p[i]) * p[i];
+		return std::sqrt(s);
+	}
+	void traceHeader(std::ofstream& f) const {
+		f << "epoch,rollbacks,lr";
+		for (int i = 0; i < nt; i++) {
+			const std::string t = wlabel[i];
+			f << ",val_esr_" << t << ",norm_" << t << ",maxabs_" << t << ",moved_" << t << ",film_norm_" << t << ",film_moved_" << t
+			  << ",enc_norm_" << t << ",head_norm_" << t;
+			for (const char* g : {"conv", "mix", "l1", "film"})
+				for (int l = 0; l < NL; l++) f << "," << g << l << "_" << t;
+		}
+		f << "\r\n";
+	}
+	void traceRow(std::ofstream& f, long epoch, const std::vector<double>& esr, double lr) {
+		f << epoch << ',' << guard.rollbacks << ',' << format("%.3e", lr);
+		if (tracePrev.size() != static_cast<size_t>(nt)) tracePrev.assign(nt, {});
+		for (int i = 0; i < nt; i++) {
+			const auto& w = model[i];
+			const Layout& L = layouts[i];
+			const bool havePrev = tracePrev[i].size() == w.size();
+			double mx = 0, moved = 0, filmMoved = 0;
+			for (size_t k = 0; k < w.size(); k++) mx = std::max(mx, static_cast<double>(std::fabs(w[k])));
+			const auto tens = L.tensors();
+			std::vector<char> isFilm(w.size(), 0);
+			for (int l = 0; l < NL; l++)
+				for (size_t k = 0; k < static_cast<size_t>(2) * L.C * L.D; k++) isFilm[L.l[l].film + k] = 1;
+			double filmSq = 0;
+			for (size_t k = 0; k < w.size(); k++) {
+				if (isFilm[k]) filmSq += static_cast<double>(w[k]) * w[k];
+				if (havePrev) {
+					const double d = static_cast<double>(w[k]) - tracePrev[i][k];
+					moved += d * d;
+					if (isFilm[k]) filmMoved += d * d;
+				}
+			}
+			const size_t encN = L.H ? static_cast<size_t>(L.H) * L.P + L.H + static_cast<size_t>(L.H) * L.H + L.H : 0;
+			f << ',' << format("%.8g", esr[i]) << ',' << format("%.6g", l2(w.data(), w.size())) << ',' << format("%.6g", mx) << ','
+			  << (havePrev ? format("%.6g", std::sqrt(moved)) : std::string()) << ',' << format("%.6g", std::sqrt(filmSq)) << ','
+			  << (havePrev ? format("%.6g", std::sqrt(filmMoved)) : std::string()) << ','
+			  << format("%.6g", L.H ? l2(&w[L.enc1], encN) : 0.0) << ','
+			  << format("%.6g", l2(&w[L.head], static_cast<size_t>(HEAD_KERNEL) * L.C));
+			const size_t C = static_cast<size_t>(L.C);
+			for (int l = 0; l < NL; l++) f << ',' << format("%.6g", l2(&w[L.l[l].conv], C * C * KERNEL[l]));
+			for (int l = 0; l < NL; l++) f << ',' << format("%.6g", l2(&w[L.l[l].mix], C));
+			for (int l = 0; l < NL; l++) f << ',' << format("%.6g", l2(&w[L.l[l].l1], C * C));
+			for (int l = 0; l < NL; l++) f << ',' << format("%.6g", l2(&w[L.l[l].film], static_cast<size_t>(2) * C * static_cast<size_t>(L.D)));
+			tracePrev[i] = w;
+		}
+		f << "\r\n";
+		f.flush();
+	}
+
 	// Hard-example mining: score a grid of training windows by the model's own ESR on a seeded sample of combinations (one
 	// batch per window, so the batch ESR is that window's mean over the combinations), then make the worst few percent
 	// the hard windows that a share of the training crops start in. A non-finite ESR ranks first.
@@ -817,6 +876,17 @@ int train(Options options) {
 		}
 	}
 
+	std::ofstream traceLog;
+	if (opt.traceWeights && !logCsv.empty()) {
+		const fs::path lp(logCsv);
+		const std::string tp = (lp.parent_path() / (lp.stem().string() + "_weights.csv")).string();
+		std::error_code ec;
+		const bool header = opt.resume.empty() || !(fs::exists(tp, ec) && fs::file_size(tp, ec) > 0);
+		traceLog.open(tp, std::ios::binary | (opt.resume.empty() ? std::ios::trunc : std::ios::app));
+		if (!traceLog) throw std::runtime_error("cannot write " + tp);
+		if (header) run.traceHeader(traceLog);
+	}
+
 	const auto t0 = std::chrono::steady_clock::now();
 	long epoch = startEpoch - 1, completed = 0, staleCycles = 0, staleEpochs = 0;
 	bool cycleImproved = false, autoStop = false, stopped = false;
@@ -850,6 +920,7 @@ int train(Options options) {
 		run.calmStreak = run.epochSpikes == 0 ? run.calmStreak + 1 : 0;
 		if (run.guard.enabled()) run.guardEpoch(epoch, esr, stress, stressBad, stressNonfinite, spikeBad);
 
+		if (traceLog.is_open()) run.traceRow(traceLog, epoch, esr, run.sched.lastLr[0]);
 		std::vector<char> isNew(nt, 0);
 		bool anyNew = false;
 		for (int i = 0; i < nt; i++) {
