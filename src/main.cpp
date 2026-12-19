@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include "cpu_check.h"
 #include <csignal>
 #include <cstdio>
 #include <exception>

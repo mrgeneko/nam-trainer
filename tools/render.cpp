@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 // pnam-render MODEL.param.nam IN.wav OUT.wav [--tier WIDTH] [--params v1,v2,...]
+#include "cpu_check.h"
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
