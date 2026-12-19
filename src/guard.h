@@ -16,9 +16,12 @@ struct DivergenceGuard {
 	std::vector<int> diverged(const std::vector<double>& esr, const std::vector<double>& best) const;
 	bool healthy(const std::vector<double>& esr, const std::vector<double>& best) const;
 	// true if the caller must take a snapshot now
-	bool wantSnapshot(long epoch, const std::vector<double>& esr, const std::vector<double>& best);
-	// `bad` receives the diverged tiers; true = roll back now
-	bool shouldRollback(const std::vector<double>& esr, const std::vector<double>& best, std::vector<int>& bad);
+	bool wantSnapshot(long epoch, const std::vector<double>& esr, const std::vector<double>& best, bool extraHealthy = true);
+	// `bad` receives the diverged tiers (validation ESR, plus `extra`: tiers another check flagged); `immediate` (a
+	// non-finite stress ESR) and a non-finite validation ESR roll back at once, `spikeBad` (too many spiked steps this
+	// epoch) counts as a bad epoch with no tier named. true = roll back now
+	bool shouldRollback(const std::vector<double>& esr, const std::vector<double>& best, std::vector<int>& bad,
+	                    const std::vector<int>& extra = {}, bool immediate = false, bool spikeBad = false);
 	// once per epoch when nothing diverged: true = multiply the learning rates by 1 / lrScale
 	bool recoverLr();
 	bool canRollback() const { return enabled() && snapEpoch >= 0 && rollbacks < maxRollbacks; }

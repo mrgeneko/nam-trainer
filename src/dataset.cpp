@@ -226,6 +226,27 @@ void Dataset::buildHoldout(double frac, bool isStatic) {
 		throw std::runtime_error("no gap between holdout blocks is longer than crop_len; nothing left to train on");
 }
 
+std::vector<long> Dataset::stressStarts(long count) const {
+	std::vector<long> picked;
+	const long len = signalLength(), crop = crop_;
+	if (count <= 0 || len < crop) return picked;
+	const long hop = std::max(1L, crop / 4);
+	std::vector<double> prefix(static_cast<size_t>(len) + 1, 0.0);
+	for (long i = 0; i < len; i++) prefix[i + 1] = prefix[i] + static_cast<double>(input[i]) * input[i];
+	std::vector<std::pair<double, long>> cand;
+	for (long s = 0; s + crop <= len; s += hop) cand.emplace_back(prefix[s + crop] - prefix[s], s);
+	std::stable_sort(cand.begin(), cand.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+	for (const auto& [score, s] : cand) {
+		if (static_cast<long>(picked.size()) >= count) break;
+		bool free = true;
+		for (long p : picked)
+			if (std::labs(p - s) < crop) { free = false; break; }
+		if (free) picked.push_back(s);
+	}
+	std::sort(picked.begin(), picked.end());
+	return picked;
+}
+
 long Dataset::drawTrainStart(NumpyRng& rng) const {
 	const long r = rng.randint(static_cast<uint32_t>(cum_.back()));
 	const size_t g = std::upper_bound(cum_.begin(), cum_.end(), r) - cum_.begin();

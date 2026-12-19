@@ -127,6 +127,13 @@ Options parseOptions(const std::vector<std::string>& args) {
 	lng("--rollback-patience", o.rollbackPatience);
 	lng("--rollback-lr-recover", o.rollbackLrRecover);
 	lng("--max-rollbacks", o.maxRollbacks);
+	lng("--stress-val-windows", o.stressValWindows);
+	lng("--stress-val-combos", o.stressValCombos);
+	dbl("--stress-factor", o.stressFactor);
+	dbl("--step-skip-factor", o.stepSkipFactor);
+	lng("--rollback-spike-steps", o.rollbackSpikeSteps);
+	lng("--snapshot-calm-epochs", o.snapshotCalmEpochs);
+	lng("--snapshot-keep", o.snapshotKeep);
 	lng("--cond-hidden", o.condHidden);
 	lng("--static-delay", o.staticDelay);
 	dbl("--head-scale", o.headScale);
@@ -279,6 +286,9 @@ Json Options::toJson() const {
 	j.set("cond_hidden", condHidden).set("per_tier_clip", perTierClip).set("skip_nonfinite_grad", skipNonfiniteGrad).set("spectral_norm", spectralNorm);
 	j.set("rollback_factor", rollbackFactor).set("rollback_lr_scale", rollbackLrScale).set("rollback_every", rollbackEvery);
 	j.set("rollback_patience", rollbackPatience).set("rollback_lr_recover", rollbackLrRecover);
+	j.set("stress_val_windows", stressValWindows).set("stress_val_combos", stressValCombos).set("stress_factor", stressFactor);
+	j.set("step_skip_factor", stepSkipFactor).set("rollback_spike_steps", rollbackSpikeSteps);
+	j.set("snapshot_calm_epochs", snapshotCalmEpochs).set("snapshot_keep", snapshotKeep);
 	j.set("max_rollbacks", maxRollbacks).set("knob_boost", boost).set("init_from", initFrom).set("freeze_tiers", f);
 	return j;
 }
@@ -299,6 +309,13 @@ std::string usageText() {
 	       "  --knob-boost NAME=mult,...  --per-tier-clip  --skip-nonfinite-grad\n"
 	       "  --rollback-factor (0=off) --rollback-lr-scale (0.5) --rollback-every (25) --rollback-patience (1)\n"
 	       "  --rollback-lr-recover (0)  --max-rollbacks (5)  --skip-param-sensitivity  --skip-per-combo-esr\n"
+	       "  --stress-val-windows N (0=off)  --stress-val-combos M (32)  --stress-factor (5): also validate on the N loudest\n"
+	       "    input windows (chosen from the data) of M combos; a non-finite or >factor x best stress ESR blocks new bests and\n"
+	       "    snapshots and counts as divergence for the rollback guard (log: <log-csv stem>_stress.csv)\n"
+	       "  --step-skip-factor K (0=off): skip an update whose loss is above K x the running median of recent steps\n"
+	       "  --rollback-spike-steps N (0=off): an epoch with >= N such spiked steps counts as diverged (needs the factor)\n"
+	       "  --snapshot-calm-epochs N (0)  --snapshot-keep K (1): snapshot only after N spike-free epochs; keep K, and a repeat\n"
+	       "    divergence steps back to the next older one\n"
 	       "  --device cpu|auto|vulkan (vulkan: build with -DPNAM_GPU=ON)  --amp off  (only these values)\n"
 	       "  --gpu-precision fp32|fp16 (fp32; with --device vulkan only: fp16 keeps the training steps' activations and\n"
 	       "    gradients in half precision, about 25% faster; even widths only, validation stays fp32)\n"

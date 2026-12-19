@@ -8,6 +8,8 @@
 #include <future>
 #include <atomic>
 #include <chrono>
+#include <deque>
+#include <random>
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
@@ -112,10 +114,21 @@ struct Run {
 	DivergenceGuard guard;
 	long skippedSteps = 0;
 	struct Snapshot {
+		long epoch = -1;
 		Weights model;
 		AdamW adam;
 		std::vector<Spectral> spectral;
-	} snapshot;
+	};
+	std::deque<Snapshot> snapshots; // oldest first; at most --snapshot-keep
+	long lastRestored = -1;         // epoch of the snapshot the last rollback restored
+	// stability extras: stress validation, step guard
+	std::vector<std::vector<Crop>> stressPlan;
+	std::vector<double> stressBest;
+	std::deque<double> recentLoss;  // losses of the last accepted steps, for the running median
+	long epochSpikes = 0, calmStreak = 0;
+	double epochMaxLoss = 0;
+	long spikedTotal = 0;
+	bool stressOn() const { return !stressPlan.empty(); }
 	Json captureChain;
 
 	void emit(const Json& j) const {
@@ -164,6 +177,8 @@ struct Run {
 	double trainEpoch(long epoch) {
 		const long steps = opt.stepsPerEpoch;
 		const int B = static_cast<int>(opt.batchSize);
+		epochSpikes = 0;
+		epochMaxLoss = 0;
 		const auto plan = planTrainEpoch(*ds, trainIdx, steps * B, torch, numpy, opt.gridSampling);
 		std::vector<std::vector<float>> grad;
 		double total = 0, window = 0;
@@ -191,6 +206,24 @@ struct Run {
 			} else {
 				l = engine->step(model, batch, loss, grad, frozen);
 			}
+			if (!std::isfinite(l) || l > epochMaxLoss) epochMaxLoss = std::isfinite(l) ? l : INF;
+			if (opt.stepSkipFactor > 0) {
+				bool spiked = !std::isfinite(l);
+				if (!spiked && recentLoss.size() >= 20) {
+					std::vector<double> v(recentLoss.begin(), recentLoss.end());
+					std::nth_element(v.begin(), v.begin() + v.size() / 2, v.end());
+					spiked = l > opt.stepSkipFactor * v[v.size() / 2];
+				}
+				if (spiked) {
+					epochSpikes++;
+					spikedTotal++;
+					std::fprintf(stderr, "  [guard] epoch %ld step %ld: loss %.4g is above %gx the running median; update skipped\n",
+					             epoch, step + 1, l, opt.stepSkipFactor);
+					continue;
+				}
+				recentLoss.push_back(l);
+				if (recentLoss.size() > 200) recentLoss.pop_front();
+			}
 			boost(grad);
 			if (opt.clipNorm > 0 || opt.skipNonfiniteGrad) {
 				const auto norms = clipGradNorm(grad, layouts, opt.clipNorm > 0 ? opt.clipNorm : INF, opt.perTierClip, frozen);
@@ -217,40 +250,94 @@ struct Run {
 		return total / steps;
 	}
 
-	// DivergenceGuard's part of the epoch, run after the validation and the scheduler step
-	void guardEpoch(long epoch, const std::vector<double>& esr) {
+	// DivergenceGuard's part of the epoch, run after the validation and the scheduler step. `stressBad` are the tiers whose
+	// stress ESR is unhealthy (`stressNonfinite`: one is not finite); `spikeBad`: too many spiked steps this epoch.
+	void guardEpoch(long epoch, const std::vector<double>& esr, const std::vector<double>& stress,
+	                const std::vector<int>& stressBad, bool stressNonfinite, bool spikeBad) {
 		std::vector<int> bad;
-		const bool trigger = guard.shouldRollback(esr, bestEsr, bad);
+		const bool trigger = guard.shouldRollback(esr, bestEsr, bad, stressBad, stressNonfinite, spikeBad);
 		std::string names; // as Python prints the list of labels
 		for (int i : bad) names += (names.empty() ? "['" : ", '") + labels[i] + "'";
 		names += "]";
-		if (trigger && guard.canRollback()) {
-			const long back = guard.snapEpoch;
-			model = snapshot.model;
-			adam = snapshot.adam;
-			spectral = snapshot.spectral;
+		std::string why;
+		for (int i : bad) {
+			if (!std::isfinite(esr[i]) || (std::isfinite(bestEsr[i]) && esr[i] > guard.factor * bestEsr[i]))
+				why += (why.empty() ? "" : ", ") + labels[i] + " val ESR " + format("%.4g", esr[i]) + " vs best " +
+				       format("%.4g", bestEsr[i]);
+			if (std::find(stressBad.begin(), stressBad.end(), i) != stressBad.end())
+				why += (why.empty() ? "" : ", ") + labels[i] + " stress ESR " + format("%.4g", stress[i]) + " vs best " +
+				       format("%.4g", stressBest[i]);
+		}
+		if (spikeBad)
+			why += (why.empty() ? "" : ", ") + std::to_string(epochSpikes) + " spiked steps";
+		if (trigger && guard.canRollback() && !snapshots.empty()) {
+			if (snapshots.size() > 1 && snapshots.back().epoch == lastRestored) {
+				std::fprintf(stderr, "  [rollback] the epoch-%ld snapshot diverged again; stepping back to epoch %ld\n",
+				             lastRestored, snapshots[snapshots.size() - 2].epoch);
+				snapshots.pop_back();
+			}
+			const Snapshot& snap = snapshots.back();
+			const long back = snap.epoch;
+			model = snap.model;
+			adam = snap.adam;
+			spectral = snap.spectral;
+			lastRestored = back;
+			guard.snapEpoch = back;
 			guard.rolledBack();
+			calmStreak = 0;
+			recentLoss.clear();
 			for (double& lr : adam.lr) lr *= guard.lrScale;
-			std::string what;
-			for (int i : bad)
-				what += (what.empty() ? "" : ", ") + labels[i] + " val ESR " + format("%.4g", esr[i]) + " vs best " +
-				        format("%.4g", bestEsr[i]);
 			std::fprintf(stderr, "  [rollback %ld/%ld] epoch %ld: %s; restored the epoch-%ld weights, lr x%g\n",
-			             guard.rollbacks, guard.maxRollbacks, epoch, what.c_str(), back, guard.lrScale);
+			             guard.rollbacks, guard.maxRollbacks, epoch, why.c_str(), back, guard.lrScale);
 		} else if (trigger) {
 			std::fprintf(stderr, "  [rollback] epoch %ld: %s diverged but no rollback is left (snapshot %s, used %ld/%ld)\n",
-			             epoch, names.c_str(), guard.snapEpoch >= 0 ? "True" : "False", guard.rollbacks, guard.maxRollbacks);
-		} else if (!bad.empty()) {
+			             epoch, (stressBad.empty() && !spikeBad ? names : why).c_str(), guard.snapEpoch >= 0 ? "True" : "False",
+			             guard.rollbacks, guard.maxRollbacks);
+		} else if (!bad.empty() || spikeBad) {
 			std::fprintf(stderr, "  [rollback] epoch %ld: %s beyond %gx best (%ld/%ld epochs); waiting\n", epoch,
-			             names.c_str(), guard.factor, guard.badStreak, guard.patience);
+			             (stressBad.empty() && !spikeBad ? names : why).c_str(), guard.factor, guard.badStreak, guard.patience);
 		} else {
-			if (guard.wantSnapshot(epoch, esr, bestEsr)) snapshot = {model, adam, spectral};
+			if (guard.wantSnapshot(epoch, esr, bestEsr, calmStreak >= opt.snapshotCalmEpochs)) {
+				snapshots.push_back({epoch, model, adam, spectral});
+				while (static_cast<long>(snapshots.size()) > std::max(1L, opt.snapshotKeep)) snapshots.pop_front();
+			}
 			if (guard.recoverLr()) {
 				for (double& lr : adam.lr) lr /= guard.lrScale;
 				std::fprintf(stderr, "  [rollback] epoch %ld: %ld clean epochs; learning rate restored by x%g (%ld cut(s) left)\n",
 				             epoch, guard.recoverAfter, 1 / guard.lrScale, guard.cuts);
 			}
 		}
+	}
+
+	// ESR per tier on the stress windows (mean over batches), the weights as validate() uses them
+	std::vector<double> validateStress() {
+		std::vector<double> esr(nt, 0);
+		const Weights w = effective();
+		for (const auto& crops : stressPlan) {
+			Batch vb = makeBatch(crops.data(), static_cast<int>(crops.size()));
+			vb.meanEnergy = meanTargetEnergy(vb, loss);
+			const EvalResult r = engine->evaluate(w, vb, loss);
+			for (int i = 0; i < nt; i++) esr[i] += r.esr[i];
+		}
+		for (double& e : esr) e /= static_cast<double>(stressPlan.size());
+		return esr;
+	}
+
+	// tiers whose stress ESR is non-finite or above stressFactor x their best; the bests move only on healthy epochs
+	std::vector<int> stressCheck(const std::vector<double>& stress, bool& nonfinite) {
+		std::vector<int> bad;
+		nonfinite = false;
+		for (int i = 0; i < nt; i++) {
+			if (!std::isfinite(stress[i])) {
+				bad.push_back(i);
+				nonfinite = true;
+			} else if (std::isfinite(stressBest[i]) && stress[i] > opt.stressFactor * stressBest[i]) {
+				bad.push_back(i);
+			} else {
+				stressBest[i] = std::min(stressBest[i], stress[i]);
+			}
+		}
+		return bad;
 	}
 
 	bool fixedWindows() const { return opt.fixedValWindows || ds->holdoutBlocks().size() > 0; }
@@ -405,6 +492,27 @@ int train(Options options) {
 	run.windows = std::make_unique<FixedWindows>(ds, static_cast<uint64_t>(opt.seed));
 	std::fprintf(stderr, "  %ld total samples (%zu train, %zu val), %s validation windows\n", nTotal,
 	             run.trainIdx.size(), run.valIdx.size(), run.fixedWindows() ? "fixed" : "random");
+	if (opt.stressValWindows > 0) {
+		// the loudest input windows (chosen from the data), on a seeded sample of combos; a separate RNG, so the
+		// training streams are untouched
+		const auto starts = ds.stressStarts(opt.stressValWindows);
+		std::vector<long> combos(static_cast<size_t>(ds.numCombos()));
+		for (size_t i = 0; i < combos.size(); i++) combos[i] = static_cast<long>(i);
+		std::mt19937_64 srng(static_cast<uint64_t>(opt.seed) ^ 0x57e55ULL);
+		std::shuffle(combos.begin(), combos.end(), srng);
+		combos.resize(static_cast<size_t>(std::min<long>(opt.stressValCombos, ds.numCombos())));
+		std::sort(combos.begin(), combos.end());
+		std::vector<Crop> all;
+		for (long c : combos)
+			for (long st : starts) all.push_back({c, st});
+		for (size_t i = 0; i < all.size(); i += static_cast<size_t>(opt.batchSize))
+			run.stressPlan.emplace_back(all.begin() + i, all.begin() + std::min(all.size(), i + static_cast<size_t>(opt.batchSize)));
+		run.stressBest.assign(run.nt, INF);
+		std::string where;
+		for (long st : starts) where += (where.empty() ? "" : ", ") + std::to_string(st);
+		std::fprintf(stderr, "  stress validation: %zu loudest windows (start samples %s) x %zu combos, %zu batches/epoch\n",
+		             starts.size(), where.c_str(), combos.size(), run.stressPlan.size());
+	}
 
 	std::string logCsv = opt.logCsv;
 	if (!opt.checkpointDir.empty()) {
@@ -596,6 +704,21 @@ int train(Options options) {
 		}
 	}
 
+	std::ofstream stressLog;
+	if (run.stressOn() && !logCsv.empty()) {
+		const fs::path lp(logCsv);
+		const std::string sp = (lp.parent_path() / (lp.stem().string() + "_stress.csv")).string();
+		std::error_code ec;
+		const bool header = opt.resume.empty() || !(fs::exists(sp, ec) && fs::file_size(sp, ec) > 0);
+		stressLog.open(sp, std::ios::binary | (opt.resume.empty() ? std::ios::trunc : std::ios::app));
+		if (!stressLog) throw std::runtime_error("cannot write " + sp);
+		if (header) {
+			stressLog << "epoch,";
+			for (const auto& w : run.wlabel) stressLog << "stress_esr_" << w << ',';
+			stressLog << "spiked_steps,max_step_loss\r\n";
+		}
+	}
+
 	const auto t0 = std::chrono::steady_clock::now();
 	long epoch = startEpoch - 1, completed = 0, staleCycles = 0, staleEpochs = 0;
 	bool cycleImproved = false, autoStop = false, stopped = false;
@@ -617,12 +740,26 @@ int train(Options options) {
 			std::fprintf(stderr, "  [restart] early: lr below %g after %ld of %ld cycle epochs\n", opt.restartLrFloor,
 			             early, nominal);
 
-		if (run.guard.enabled()) run.guardEpoch(epoch, esr);
+		std::vector<double> stress;
+		std::vector<int> stressBad;
+		bool stressNonfinite = false;
+		if (run.stressOn()) {
+			stress = run.validateStress();
+			stressBad = run.stressCheck(stress, stressNonfinite);
+		}
+		const bool spikeBad = opt.rollbackSpikeSteps > 0 && run.epochSpikes >= opt.rollbackSpikeSteps;
+		run.calmStreak = run.epochSpikes == 0 ? run.calmStreak + 1 : 0;
+		if (run.guard.enabled()) run.guardEpoch(epoch, esr, stress, stressBad, stressNonfinite, spikeBad);
 
 		std::vector<char> isNew(nt, 0);
 		bool anyNew = false;
 		for (int i = 0; i < nt; i++) {
 			if (!(esr[i] < run.bestEsr[i])) continue;
+			if (std::find(stressBad.begin(), stressBad.end(), i) != stressBad.end()) {
+				std::fprintf(stderr, "  [stress] epoch %ld: %s val ESR %.6f would be a new best but its stress ESR %.4g is "
+				                     "unhealthy; not kept\n", epoch, run.wlabel[i].c_str(), esr[i], stress[i]);
+				continue;
+			}
 			run.bestEsr[i] = esr[i];
 			run.bestState[i] = run.effective();
 			isNew[i] = 1;
@@ -655,6 +792,18 @@ int train(Options options) {
 		std::fprintf(stderr, "  [%4ld/%s]  train=%.6f  val_loss=%.6f  ESR[%s]  lr=%.2e  (%.2fh, %.3f s/step)\n", epoch,
 		             openEnded ? "inf" : std::to_string(opt.epochs).c_str(), trainLoss, valLoss, esrText.c_str(), lrNow,
 		             elapsed / 3600, secPerStep);
+		if (run.stressOn()) {
+			std::string st;
+			for (int i = 0; i < nt; i++) st += (i ? "  " : "") + run.wlabel[i] + "=" + format("%.6f", stress[i]);
+			std::fprintf(stderr, "                stress ESR[%s]  spiked steps %ld  max step loss %.4g\n", st.c_str(),
+			             run.epochSpikes, run.epochMaxLoss);
+			if (stressLog.is_open()) {
+				stressLog << epoch << ',';
+				for (double e : stress) stressLog << format("%.8f", e) << ',';
+				stressLog << run.epochSpikes << ',' << format("%.6g", run.epochMaxLoss) << "\r\n";
+				stressLog.flush();
+			}
+		}
 		if (log.is_open()) {
 			log << epoch << ',' << format("%.8f", trainLoss) << ',' << format("%.8f", valLoss) << ',';
 			for (double e : esr) log << format("%.8f", e) << ',';

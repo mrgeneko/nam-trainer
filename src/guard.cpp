@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "guard.h"
 
+#include <algorithm>
 #include <cmath>
 
 namespace pnam {
@@ -20,22 +21,27 @@ bool DivergenceGuard::healthy(const std::vector<double>& esr, const std::vector<
 	return true;
 }
 
-bool DivergenceGuard::wantSnapshot(long epoch, const std::vector<double>& esr, const std::vector<double>& best) {
-	if (!enabled() || !healthy(esr, best)) return false;
+bool DivergenceGuard::wantSnapshot(long epoch, const std::vector<double>& esr, const std::vector<double>& best,
+                                   bool extraHealthy) {
+	if (!enabled() || !extraHealthy || !healthy(esr, best)) return false;
 	if (snapEpoch >= 0 && epoch - snapEpoch < every) return false;
 	snapEpoch = epoch;
 	return true;
 }
 
 bool DivergenceGuard::shouldRollback(const std::vector<double>& esr, const std::vector<double>& best,
-                                     std::vector<int>& bad) {
+                                     std::vector<int>& bad, const std::vector<int>& extra, bool immediate,
+                                     bool spikeBad) {
 	bad = diverged(esr, best);
-	if (bad.empty()) {
+	for (int t : extra)
+		if (std::find(bad.begin(), bad.end(), t) == bad.end()) bad.push_back(t);
+	if (bad.empty() && !spikeBad) {
 		badStreak = 0;
 		return false;
 	}
 	cleanEpochs = 0;
 	badStreak++;
+	if (immediate) return true;
 	for (int i : bad)
 		if (!std::isfinite(esr[i])) return true;
 	return badStreak >= patience;

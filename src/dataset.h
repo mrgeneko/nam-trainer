@@ -40,6 +40,8 @@ public:
 	const std::vector<std::pair<long, long>>& holdoutBlocks() const { return holdout_; }
 	const std::vector<std::pair<long, long>>& trainGaps() const { return gaps_; }
 	long drawTrainStart(NumpyRng& rng) const;
+	// starts of the `count` loudest (input energy) non-overlapping crops, ascending: the data's own stress windows
+	std::vector<long> stressStarts(long count) const;
 	// non-overlapping crop starts tiling each gap between holdout blocks from its first sample (the official trainer's segments)
 	std::vector<long> gridStarts() const;
 	// copy one crop into slot e of the batch (zero-padded if the signal is shorter than the crop)
