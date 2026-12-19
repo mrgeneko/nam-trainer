@@ -12,11 +12,18 @@ if(NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU" OR CMAKE_CXX_COMPILER_FRONTEND_
                       "On Windows use MinGW GCC or the clang++ driver.")
 endif()
 
-# SIMD is chosen at build time.
-option(PNAM_NATIVE "Tune for the build machine (-march/-mcpu=native)" ON)
+# SIMD is chosen at build time. -march=native uses everything the build machine's CPU has (AVX-512 on a Zen 5), and the
+# binary then stops with an illegal instruction on an older CPU; programs check this at start (src/cpu_check.h) and say
+# so. A binary meant to be copied to other machines (a static build, or a cross-compile) defaults to AVX2 and FMA only.
+option(PNAM_STATIC "Link the runtime libraries into the binaries, for distribution (Linux, Windows)" OFF)
+if(PNAM_STATIC OR CMAKE_CROSSCOMPILING)
+  set(PNAM_NATIVE_DEFAULT OFF)
+else()
+  set(PNAM_NATIVE_DEFAULT ON)
+endif()
+option(PNAM_NATIVE "Tune for the build machine (-march/-mcpu=native); the default is off for a static or cross build" ${PNAM_NATIVE_DEFAULT})
 option(PNAM_AVX512 "x86-64: use 16-wide AVX-512 kernels" OFF)
 option(PNAM_GPU "Build the Vulkan training tier (--device vulkan)" OFF)
-option(PNAM_STATIC "Link the runtime libraries into the binaries, for distribution (Linux, Windows)" OFF)
 if(PNAM_STATIC AND NOT APPLE)
   add_link_options(-static)
 endif()
@@ -33,6 +40,11 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|amd64" OR CMAKE_OSX_ARCHITECTURE
   endif()
 elseif(PNAM_NATIVE)
   set(SIMD_FLAGS -mcpu=native)
+endif()
+
+if(SIMD_FLAGS)
+  string(REPLACE ";" " " PNAM_SIMD_TEXT "${SIMD_FLAGS}")
+  message(STATUS "SIMD flags: ${PNAM_SIMD_TEXT}")
 endif()
 
 find_package(Threads REQUIRED)
