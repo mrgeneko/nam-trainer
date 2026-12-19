@@ -371,16 +371,29 @@ struct Run {
 		std::shuffle(combos.begin(), combos.end(), srng);
 		combos.resize(static_cast<size_t>(std::min<long>(std::max(1L, opt.hardCropCombos), ds->numCombos())));
 		const Weights w = effective();
-		std::vector<std::pair<double, long>> scored;
+		// per window: the squared error and target energy summed over the combinations; the ESR floor is taken against the
+		// mean energy of all the windows, because a batch holds a single window and a silent one would have no floor at all
+		struct Win { long start; std::vector<double> num; double energy; };
+		std::vector<Win> wins;
+		double meanEnergy = 0;
 		for (long s : starts) {
 			std::vector<Crop> crops;
 			for (long c : combos) crops.push_back({c, s});
 			Batch vb = makeBatch(crops.data(), static_cast<int>(crops.size()));
 			vb.meanEnergy = meanTargetEnergy(vb, loss);
 			const EvalResult r = engine->evaluate(w, vb, loss);
+			wins.push_back({s, r.num, r.energy});
+			meanEnergy += r.energy;
+		}
+		meanEnergy /= static_cast<double>(wins.size());
+		std::vector<std::pair<double, long>> scored;
+		for (const Win& x : wins) {
 			double worst = 0;
-			for (int i = 0; i < nt; i++) worst = std::max(worst, std::isfinite(r.esr[i]) ? r.esr[i] : INF);
-			scored.emplace_back(worst, s);
+			for (int i = 0; i < nt; i++) {
+				const double e = x.num[i] / std::max(x.energy, static_cast<double>(loss.floor) * meanEnergy + 1e-12);
+				worst = std::max(worst, std::isfinite(e) ? e : INF);
+			}
+			scored.emplace_back(worst, x.start);
 		}
 		std::stable_sort(scored.begin(), scored.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
 		const size_t keep = std::max<size_t>(1, static_cast<size_t>(std::ceil(static_cast<double>(scored.size()) * std::min(1.0, std::max(opt.hardCropTop, 0.0)))));
