@@ -40,6 +40,12 @@ struct Options {
 	bool skipParamSensitivity = false, skipPerComboEsr = false;
 	double rollbackFactor = 0, rollbackLrScale = 0.5;
 	long rollbackEvery = 25, rollbackPatience = 1, rollbackLrRecover = 0, maxRollbacks = 5;
+	// stability extras, all off by default
+	long stressValWindows = 0, stressValCombos = 32; // validate also on the N loudest input windows of M combos
+	double stressFactor = 5;                         // stress ESR beyond this x its best (or non-finite) = unhealthy
+	double stepSkipFactor = 0;                       // skip an update whose loss is above this x the running median
+	long rollbackSpikeSteps = 0;                     // an epoch with this many spiked steps counts as diverged
+	long snapshotCalmEpochs = 0, snapshotKeep = 1;   // snapshot only after N spike-free epochs; keep this many
 	std::vector<std::pair<std::string, double>> knobBoost;
 	std::string initFrom;
 	std::vector<std::string> freezeTiers;
