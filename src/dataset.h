@@ -46,6 +46,8 @@ public:
 	// +-crop/8 samples. The trainer fills them with the validation crops that failed. Off (and no RNG draw) when empty.
 	void setPinned(std::vector<Crop> crops, double fraction) { pinned_ = std::move(crops); pinnedFrac_ = pinned_.empty() ? 0 : fraction; }
 	const std::vector<Crop>& pinned() const { return pinned_; }
+	void notePinnedDrawn() const { pinnedDrawn_++; }
+	long takePinnedDrawn() const { const long v = pinnedDrawn_; pinnedDrawn_ = 0; return v; }  // draws since the last call
 	double pinnedFraction() const { return pinnedFrac_; }
 	// starts of the `count` loudest (input energy) non-overlapping crops, ascending: the data's own stress windows
 	std::vector<long> stressStarts(long count) const;
@@ -73,6 +75,7 @@ private:
 	std::vector<long> cum_;
 	std::vector<long> hard_;
 	std::vector<Crop> pinned_;
+	mutable long pinnedDrawn_ = 0;
 	double pinnedFrac_ = 0;
 	double hardFrac_ = 0;
 	long hardHop_ = 1;

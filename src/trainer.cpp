@@ -130,7 +130,39 @@ struct Run {
 	long spikedTotal = 0;
 	bool stressOn() const { return !stressPlan.empty(); }
 	std::vector<Crop> learned;
-	std::vector<double> learnedBest;
+	std::vector<long> learnedEpoch;    // epoch each pinned crop was added
+	std::vector<double> learnedEsr;    // its ESR then
+	std::vector<double> learnedBest, learnedLast;
+	std::ofstream eventLog;
+	std::string learnedPath;
+	// guard_events.csv: one row per guard decision, so what the guard did and why can be checked afterwards. The ESR columns
+	// are the first tier's; a missing value is empty.
+	void logEvent(long epoch, const std::string& kind, const std::vector<double>& esr, const std::vector<double>& stress,
+	              long restored, const std::string& detail) {
+		if (!eventLog.is_open()) return;
+		auto f = [](const std::vector<double>& v, size_t i) { return i < v.size() ? format("%.6g", v[i]) : std::string(); };
+		std::string d = detail;
+		for (char& c : d)
+			if (c == ',' || c == '\n' || c == '\r') c = ';';
+		eventLog << epoch << ',' << kind << ',' << f(esr, 0) << ',' << f(bestEsr, 0) << ',' << f(stress, 0) << ',' << f(stressBest, 0) << ','
+		         << f(learnedLast, 0) << ',' << f(learnedBest, 0) << ',' << epochSpikes << ',' << (restored >= 0 ? std::to_string(restored) : "")
+		         << ',' << guard.rollbacks << ',' << guard.maxRollbacks << ',' << (guard.canRollback() ? 1 : 0) << ',' << learned.size()
+		         << ',' << d << "\r\n";
+		eventLog.flush();
+	}
+	void writeLearned() {
+		if (learnedPath.empty()) return;
+		std::ofstream f(learnedPath, std::ios::binary | std::ios::trunc);
+		f << "added_epoch,combo,start,seconds,esr_when_added";
+		for (const auto& n : ds->paramNames) f << ',' << n;
+		f << "\r\n";
+		for (size_t k = 0; k < learned.size(); k++) {
+			f << learnedEpoch[k] << ',' << learned[k].combo << ',' << learned[k].start << ',' << format("%.3f", learned[k].start / 48000.0)
+			  << ',' << format("%.6g", learnedEsr[k]);
+			for (double v : ds->knobValues(learned[k].combo)) f << ',' << format("%.4f", v);
+			f << "\r\n";
+		}
+	}
 	// ESR of the pinned failing crops (one batch), per tier; the first healthy evaluation after they are added sets the
 	// baseline, and later ones more than stressFactor x that are unhealthy
 	std::vector<int> learnedCheck(bool& nonfinite) {
@@ -139,6 +171,7 @@ struct Run {
 		Batch vb = makeBatch(learned.data(), static_cast<int>(learned.size()));
 		vb.meanEnergy = meanTargetEnergy(vb, loss);
 		const EvalResult r = engine->evaluate(effective(), vb, loss);
+		learnedLast.assign(r.esr.begin(), r.esr.begin() + nt);
 		for (int i = 0; i < nt; i++) {
 			if (!std::isfinite(r.esr[i])) { bad.push_back(i); nonfinite = true; }
 			else if (std::isfinite(learnedBest[i]) && r.esr[i] > opt.stressFactor * learnedBest[i]) bad.push_back(i);
@@ -236,6 +269,7 @@ struct Run {
 					spikedTotal++;
 					std::fprintf(stderr, "  [guard] epoch %ld step %ld: loss %.4g is above %gx the running median; update skipped\n",
 					             epoch, step + 1, l, opt.stepSkipFactor);
+					logEvent(epoch, "step_skipped", {}, {}, -1, "step " + std::to_string(step + 1) + " loss " + format("%.4g", l));
 					continue;
 				}
 				recentLoss.push_back(l);
@@ -288,20 +322,27 @@ struct Run {
 		if (spikeBad)
 			why += (why.empty() ? "" : ", ") + std::to_string(epochSpikes) + " spiked steps";
 		if (!guard.diverged(esr, bestEsr).empty()) {
+			logEvent(epoch, "diverged", esr, stress, -1, why.empty() ? "validation beyond the factor of best" : why);
 			const auto worst = diagnoseValidation(epoch);
 			if (opt.learnFailures > 0 && !worst.empty()) {
 				size_t added = 0;
-				for (const Crop& c : worst) {
+				for (const auto& [c, e] : worst) {
 					bool have = false;
 					for (const Crop& l : learned) have = have || (l.combo == c.combo && std::labs(l.start - c.start) < ds->cropLen() / 8);
-					if (!have) { learned.push_back(c); added++; }
+					if (!have) { learned.push_back(c); learnedEpoch.push_back(epoch); learnedEsr.push_back(e); added++; }
 				}
-				while (static_cast<long>(learned.size()) > opt.learnFailures) learned.erase(learned.begin());
+				while (static_cast<long>(learned.size()) > opt.learnFailures) {
+					learned.erase(learned.begin());
+					learnedEpoch.erase(learnedEpoch.begin());
+					learnedEsr.erase(learnedEsr.begin());
+				}
 				if (added) {
 					ds->setPinned(learned, opt.learnFraction);
 					learnedBest.assign(nt, std::numeric_limits<double>::infinity());
 					std::fprintf(stderr, "  [learn] %zu new failing crop(s); %zu pinned: %.0f%% of the training crops now start there, and their ESR is checked each epoch\n",
 					             added, learned.size(), opt.learnFraction * 100);
+					writeLearned();
+					logEvent(epoch, "learn", esr, stress, -1, std::to_string(added) + " new crops; worst combo " + std::to_string(worst[0].first.combo) + " start " + std::to_string(worst[0].first.start) + " ESR " + format("%.4g", worst[0].second) + "; " + std::to_string(learned.size()) + " pinned, " + format("%.0f", opt.learnFraction * 100) + "% of training crops");
 				}
 			}
 		}
@@ -309,6 +350,7 @@ struct Run {
 			if (snapshots.size() > 1 && snapshots.back().epoch == lastRestored) {
 				std::fprintf(stderr, "  [rollback] the epoch-%ld snapshot diverged again; stepping back to epoch %ld\n",
 				             lastRestored, snapshots[snapshots.size() - 2].epoch);
+				logEvent(epoch, "step_back", esr, stress, snapshots[snapshots.size() - 2].epoch, "snapshot " + std::to_string(lastRestored) + " diverged again");
 				snapshots.pop_back();
 			}
 			const Snapshot& snap = snapshots.back();
@@ -324,7 +366,11 @@ struct Run {
 			for (double& lr : adam.lr) lr *= guard.lrScale;
 			std::fprintf(stderr, "  [rollback %ld/%ld] epoch %ld: %s; restored the epoch-%ld weights, lr x%g\n",
 			             guard.rollbacks, guard.maxRollbacks, epoch, why.c_str(), back, guard.lrScale);
+			logEvent(epoch, guard.rollbacks >= guard.maxRollbacks ? "rollback_last" : "rollback", esr, stress, back,
+			         why + "; lr x" + format("%g", guard.lrScale) + "; " + std::to_string(snapshots.size()) + " snapshot(s) held");
 		} else if (trigger) {
+			logEvent(epoch, guard.rollbacks >= guard.maxRollbacks ? "no_rollback_left" : "no_snapshot", esr, stress, -1,
+			         (stressBad.empty() && !spikeBad ? names : why) + "; training continues without the guard acting");
 			std::fprintf(stderr, "  [rollback] epoch %ld: %s diverged but no rollback is left (snapshot %s, used %ld/%ld)\n",
 			             epoch, (stressBad.empty() && !spikeBad ? names : why).c_str(), guard.snapEpoch >= 0 ? "True" : "False",
 			             guard.rollbacks, guard.maxRollbacks);
@@ -334,6 +380,7 @@ struct Run {
 		} else {
 			if (guard.wantSnapshot(epoch, esr, bestEsr, calmStreak >= opt.snapshotCalmEpochs)) {
 				snapshots.push_back({epoch, model, adam, spectral});
+				logEvent(epoch, "snapshot", esr, stress, epoch, std::to_string(snapshots.size()) + " held");
 				while (static_cast<long>(snapshots.size()) > std::max(1L, opt.snapshotKeep)) snapshots.pop_front();
 			}
 			if (guard.recoverLr()) {
@@ -347,7 +394,7 @@ struct Run {
 	// After a validation divergence: score every validation crop alone and name the worst ones (combo, knob values, start),
 	// so the failing region is known instead of a batch mean. Only for fixed validation windows (random ones would draw from
 	// the numpy stream); the RNG streams are put back, so training goes on exactly as without it.
-	std::vector<Crop> diagnoseValidation(long epoch) {
+	std::vector<std::pair<Crop, double>> diagnoseValidation(long epoch) {
 		if (!fixedWindows() || opt.staticMode) return {};
 		const std::string ts = torch.save(), ns = numpy.save();
 		const auto plan = planValidation(*ds, valIdx, opt.batchSize, opt.valPasses, windows.get(), torch, numpy);
@@ -390,13 +437,13 @@ struct Run {
 			std::fprintf(stderr, "    %s ESR %.4g  combo %ld  start sample %ld  [%s]\n", labels[hits[k].tier].c_str(),
 			             hits[k].esr, hits[k].crop.combo, hits[k].crop.start, knobs.c_str());
 		}
-		std::vector<Crop> worst;
+		std::vector<std::pair<Crop, double>> worst;
 		for (const Hit& h : hits) {
 			if (static_cast<long>(worst.size()) >= opt.learnFailures) break;
 			if (!(!std::isfinite(h.esr) || h.esr > 1.0)) break;
 			bool dup = false;
-			for (const Crop& c : worst) dup = dup || (c.combo == h.crop.combo && std::labs(c.start - h.crop.start) < ds->cropLen() / 8);
-			if (!dup) worst.push_back(h.crop);
+			for (const auto& c : worst) dup = dup || (c.first.combo == h.crop.combo && std::labs(c.first.start - h.crop.start) < ds->cropLen() / 8);
+			if (!dup) worst.emplace_back(h.crop, h.esr);
 		}
 		return worst;
 	}
@@ -992,6 +1039,19 @@ int train(Options options) {
 		}
 	}
 
+	if ((run.guard.enabled() || run.stressOn()) && !logCsv.empty()) {
+		const fs::path lp(logCsv);
+		const std::string ep = (lp.parent_path() / (lp.stem().string() + "_events.csv")).string();
+		run.learnedPath = (lp.parent_path() / (lp.stem().string() + "_learned.csv")).string();
+		std::error_code ec;
+		const bool header = opt.resume.empty() || !(fs::exists(ep, ec) && fs::file_size(ep, ec) > 0);
+		run.eventLog.open(ep, std::ios::binary | (opt.resume.empty() ? std::ios::trunc : std::ios::app));
+		if (!run.eventLog) throw std::runtime_error("cannot write " + ep);
+		if (header)
+			run.eventLog << "epoch,event,val_esr,best_val_esr,stress_esr,best_stress_esr,learned_esr,best_learned_esr,spiked_steps,restored_epoch,"
+			                "rollbacks_used,rollbacks_max,guard_can_rollback,pinned_crops,detail\r\n";
+	}
+
 	std::ofstream stressLog;
 	if (run.stressOn() && !logCsv.empty()) {
 		const fs::path lp(logCsv);
@@ -1003,7 +1063,8 @@ int train(Options options) {
 		if (header) {
 			stressLog << "epoch,";
 			for (const auto& w : run.wlabel) stressLog << "stress_esr_" << w << ',';
-			stressLog << "spiked_steps,max_step_loss\r\n";
+			for (const auto& w : run.wlabel) stressLog << "learned_esr_" << w << ',';
+			stressLog << "pinned_crops,pinned_draws,spiked_steps,max_step_loss\r\n";
 		}
 	}
 
@@ -1115,7 +1176,8 @@ int train(Options options) {
 			if (stressLog.is_open()) {
 				stressLog << epoch << ',';
 				for (double e : stress) stressLog << format("%.8f", e) << ',';
-				stressLog << run.epochSpikes << ',' << format("%.6g", run.epochMaxLoss) << "\r\n";
+				for (int i = 0; i < nt; i++) stressLog << (static_cast<size_t>(i) < run.learnedLast.size() ? format("%.8f", run.learnedLast[i]) : std::string()) << ',';
+				stressLog << run.learned.size() << ',' << ds.takePinnedDrawn() << ',' << run.epochSpikes << ',' << format("%.6g", run.epochMaxLoss) << "\r\n";
 				stressLog.flush();
 			}
 		}
@@ -1182,6 +1244,13 @@ int train(Options options) {
 	const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 	std::fprintf(stderr, "\nTraining finished (%.0fs, %.1fs/epoch, %ld epochs)\n", elapsed,
 	             elapsed / std::max(1L, completed), completed);
+	if (run.guard.enabled() || run.stressOn()) {
+		const std::string sum = "rollbacks " + std::to_string(run.guard.rollbacks) + "/" + std::to_string(run.guard.maxRollbacks) +
+		                        (run.guard.canRollback() ? "" : " (none left)") + "; steps skipped " + std::to_string(run.spikedTotal) +
+		                        "; pinned failing crops " + std::to_string(run.learned.size());
+		std::fprintf(stderr, "Guard summary: %s\n", sum.c_str());
+		run.logEvent(completed, "summary", {}, {}, -1, sum);
+	}
 	std::string bests;
 	for (int i = 0; i < nt; i++)
 		if (!run.bestState[i].empty())
