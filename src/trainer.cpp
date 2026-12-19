@@ -441,6 +441,43 @@ struct Run {
 			std::printf("%-26s val ESR %.5g   stress ESR %.5g\n", label.c_str(), esr[0], st[0]);
 			std::fflush(stdout);
 		};
+		if (!opt.probeLayers.empty()) {
+			std::vector<int> layers;
+			for (size_t p = 0; p < opt.probeLayers.size();) {
+				const size_t q = opt.probeLayers.find(',', p);
+				layers.push_back(std::stoi(opt.probeLayers.substr(p, q == std::string::npos ? q : q - p)));
+				p = q == std::string::npos ? opt.probeLayers.size() : q + 1;
+			}
+			const auto tn = L.tensors();
+			const size_t f0 = L.H ? 5 : 1;
+			auto range = [&](int l) { return std::make_pair(tn[f0 + 7 * l].first, tn[f0 + 7 * l + 6].first + tn[f0 + 7 * l + 6].second); };
+			auto put = [&](const std::vector<float>& from, std::vector<float> into, size_t lo, size_t hi) {
+				for (size_t i = lo; i < hi; i++) into[i] = from[i];
+				return into;
+			};
+			std::string names;
+			for (int l : layers) names += (names.empty() ? "" : ",") + std::to_string(l);
+			std::vector<float> a2 = A, b2 = B;
+			for (int l : layers) {
+				a2 = put(B, a2, range(l).first, range(l).second);
+				b2 = put(A, b2, range(l).first, range(l).second);
+			}
+			score(a2, "A with B's layers " + names);
+			score(b2, "B with A's layers " + names);
+			const char* tname[] = {"conv", "conv bias", "mix", "1x1", "1x1 bias", "film", "film bias"};
+			for (int dir = 0; dir < 2; dir++)
+				for (int l : layers)
+					for (int t = 0; t < 7; t++) {
+						const auto& tt = tn[f0 + 7 * l + t];
+						score(put(dir ? A : B, dir ? B : A, tt.first, tt.first + tt.second),
+						      std::string(dir ? "B with A's " : "A with B's ") + "L" + std::to_string(l) + " " + tname[t]);
+					}
+			model[0] = B;
+			torch.load(ts);
+			numpy.load(ns);
+			diagnoseValidation(0);
+			return;
+		}
 		std::vector<float> w(A.size());
 		for (int k = 0; k <= 10; k++) {
 			const float t = static_cast<float>(k) / 10.f;
