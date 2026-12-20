@@ -313,6 +313,15 @@ static void testSampling() {
 		for (size_t i = 0; i < std::min(got.size(), ref.size()); i++)
 			bad += got[i].combo != (long)ref[i].items[0].asNumber() || got[i].start != (long)ref[i].items[1].asNumber();
 		below(name + ": crops differing from param_train (of " + std::to_string(ref.size()) + ")", bad, 0);
+		// --focus-combos: half of the crops forced to combination 2, the rest drawn as usual (1 in numCombos)
+		Dataset fds(toy, o.cropLen, o.holdoutFrac, true);
+		fds.setFocus({2}, 0.5);
+		const long items = 6000;
+		const auto plan = planTrainEpoch(fds, s.train, items, torch, numpy);
+		long hit = 0;
+		for (const auto& c : plan) hit += c.combo == 2;
+		const double expect = 0.5 + 0.5 / static_cast<double>(ds.numCombos());
+		below(name + ": focus draw share off by (percent points)", std::fabs(100.0 * hit / items - 100.0 * expect), 4.0);
 	}
 }
 
