@@ -15,6 +15,9 @@ std::vector<double> paramSensitivity(Engine& engine, int tier, const std::vector
                                      const std::vector<float>& audio);
 // ESR of every combination over its whole output, ignoring the first second
 std::vector<double> perComboEsr(Engine& engine, int tier, const std::vector<float>& w, const Dataset& ds);
+// the same for the listed combinations only
+std::vector<double> perComboEsr(Engine& engine, int tier, const std::vector<float>& w, const Dataset& ds,
+                                const std::vector<long>& combos);
 
 std::string pythonFloat(double v); // repr(float)
 std::string perComboSummary(const std::vector<std::string>& names, const std::vector<std::vector<double>>& knobs,

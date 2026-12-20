@@ -509,6 +509,52 @@ struct Run {
 		f.flush();
 	}
 
+	// --best-gate-factor: the combinations that ran away so far, kept in view so that no epoch which brings one back becomes the best
+	std::vector<long> watch;
+	void watchInit() {
+		const std::string& s = opt.watchCombos;
+		for (size_t p = 0; p < s.size();) {
+			const size_t q = s.find(',', p);
+			const long c = std::stol(s.substr(p, q == std::string::npos ? q : q - p));
+			p = q == std::string::npos ? s.size() : q + 1;
+			if (c < 0 || c >= ds->numCombos()) throw std::runtime_error("--watch-combos: no combination " + std::to_string(c));
+			if (std::find(watch.begin(), watch.end(), c) == watch.end()) watch.push_back(c);
+		}
+	}
+	// scan every combination with the current weights; watch the ones beyond factor x the median (or non-finite)
+	void scanWatch(long epoch, const std::vector<float>& w, const std::vector<double>& esrNow, const std::vector<double>& stress) {
+		const std::vector<double> e = perComboEsr(*engine, full, w, *ds);
+		std::vector<double> fin;
+		for (double v : e) if (std::isfinite(v)) fin.push_back(v);
+		std::sort(fin.begin(), fin.end());
+		const double med = fin.empty() ? 0.0 : fin[fin.size() / 2];
+		size_t added = 0;
+		for (size_t c = 0; c < e.size(); c++)
+			if ((!std::isfinite(e[c]) || e[c] > opt.bestGateFactor * med) &&
+			    std::find(watch.begin(), watch.end(), static_cast<long>(c)) == watch.end()) {
+				watch.push_back(static_cast<long>(c));
+				added++;
+			}
+		while (static_cast<long>(watch.size()) > std::max(1L, opt.bestGateMaxWatch)) watch.erase(watch.begin());
+		std::fprintf(stderr, "  [watch] epoch %ld: scanned %zu combinations, median ESR %.4g; %zu new watched, %zu in all\n", epoch, e.size(), med,
+		             added, watch.size());
+		logEvent(epoch, "watch_scan", esrNow, stress, -1, "median " + format("%.4g", med) + "; " + std::to_string(added) + " added; " + std::to_string(watch.size()) + " watched");
+	}
+	// true if no watched combination is beyond factor x `valEsr` (or non-finite) with weights w; why names the worst
+	bool watchOk(const std::vector<float>& w, double valEsr, std::string& why) {
+		const std::vector<double> e = perComboEsr(*engine, full, w, *ds, watch);
+		const double limit = opt.bestGateFactor * std::max(valEsr, 1e-3);
+		long worst = -1;
+		double worstEsr = 0;
+		for (size_t k = 0; k < e.size(); k++)
+			if (!std::isfinite(e[k]) || e[k] > limit) {
+				if (worst < 0 || !(e[k] <= worstEsr)) { worst = watch[k]; worstEsr = e[k]; }
+			}
+		if (worst < 0) return true;
+		why = "combination " + std::to_string(worst) + " has ESR " + format("%.4g", worstEsr) + " (limit " + format("%.4g", limit) + ")";
+		return false;
+	}
+
 	// --score-weights: the end-of-run per-combination ESR check on each listed raw weight file
 	void scoreWeights(const std::string& spec) {
 		for (size_t p = 0; p < spec.size();) {
@@ -1104,6 +1150,7 @@ int train(Options options) {
 		if (header) run.traceHeader(traceLog);
 	}
 
+	if (opt.bestGateFactor > 0) run.watchInit();
 	if (!opt.scoreWeights.empty()) {
 		run.scoreWeights(opt.scoreWeights);
 		return 0;
@@ -1157,6 +1204,8 @@ int train(Options options) {
 
 		if (traceLog.is_open()) run.traceRow(traceLog, epoch, esr, run.sched.lastLr[0]);
 		std::vector<char> isNew(nt, 0);
+		if (opt.bestGateFactor > 0 && opt.bestGateScanEvery > 0 && epoch % opt.bestGateScanEvery == 0 && !opt.staticMode)
+			run.scanWatch(epoch, run.effective()[full], esr, stress);
 		bool anyNew = false;
 		for (int i = 0; i < nt; i++) {
 			if (!(esr[i] < run.bestEsr[i])) continue;
@@ -1164,6 +1213,15 @@ int train(Options options) {
 				std::fprintf(stderr, "  [stress] epoch %ld: %s val ESR %.6f would be a new best but its stress ESR %.4g is "
 				                     "unhealthy; not kept\n", epoch, run.wlabel[i].c_str(), esr[i], stress[i]);
 				continue;
+			}
+			if (i == full && opt.bestGateFactor > 0 && !run.watch.empty()) {
+				std::string why;
+				if (!run.watchOk(run.effective()[i], esr[i], why)) {
+					std::fprintf(stderr, "  [watch] epoch %ld: %s val ESR %.6f would be a new best but %s; not kept\n", epoch,
+					             run.wlabel[i].c_str(), esr[i], why.c_str());
+					run.logEvent(epoch, "best_rejected", esr, stress, -1, why);
+					continue;
+				}
 			}
 			run.bestEsr[i] = esr[i];
 			run.bestState[i] = run.effective();

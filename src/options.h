@@ -54,6 +54,9 @@ struct Options {
 	long rollbackResetEpochs = 0;   // >0: the rollback budget counts rollbacks since the last N healthy epochs, not the run's total
 	double exportGateFactor = 0;    // >0: export the newest best whose per-combination ESR has none above factor x the median
 	long exportGateKeep = 8;        // ... choosing among this many most recent bests
+	double bestGateFactor = 0;      // >0: a new best must keep every watched combination within factor x its validation ESR
+	long bestGateScanEvery = 0, bestGateMaxWatch = 64;  // every N epochs scan all combinations and watch the bad ones; cap
+	std::string watchCombos;        // combinations watched from the start (comma-separated indices)
 	std::vector<std::pair<std::string, double>> knobBoost;
 	std::string initFrom;
 	std::vector<std::string> freezeTiers;

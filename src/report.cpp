@@ -34,12 +34,13 @@ std::vector<double> paramSensitivity(Engine& engine, int tier, const std::vector
 	return result;
 }
 
-std::vector<double> perComboEsr(Engine& engine, int tier, const std::vector<float>& w, const Dataset& ds) {
+std::vector<double> perComboEsr(Engine& engine, int tier, const std::vector<float>& w, const Dataset& ds,
+                                const std::vector<long>& combos) {
 	constexpr long WARMUP = 48000;
 	const long n = ds.signalLength();
 	const std::vector<float> audio(ds.input.begin(), ds.input.begin() + n);
 	std::vector<double> result;
-	for (long c = 0; c < ds.numCombos(); c++) {
+	for (long c : combos) {
 		const std::vector<float> knobs(ds.knobs(c), ds.knobs(c) + ds.numParams());
 		const auto y = engine.render(tier, w, audio, knobs);
 		const float* target = ds.output(c);
@@ -52,6 +53,12 @@ std::vector<double> perComboEsr(Engine& engine, int tier, const std::vector<floa
 		result.push_back(num / (den + 1e-12));
 	}
 	return result;
+}
+
+std::vector<double> perComboEsr(Engine& engine, int tier, const std::vector<float>& w, const Dataset& ds) {
+	std::vector<long> all(static_cast<size_t>(ds.numCombos()));
+	for (long c = 0; c < ds.numCombos(); c++) all[static_cast<size_t>(c)] = c;
+	return perComboEsr(engine, tier, w, ds, all);
 }
 
 std::string pythonFloat(double v) {

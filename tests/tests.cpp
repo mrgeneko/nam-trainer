@@ -818,6 +818,23 @@ static void testGuardBudget() {
 	}
 }
 
+// --best-gate-*: scans watch the badly scored combinations and a new best is refused while one is out of bounds; the export gate
+// logs one verdict per candidate. Both write to the event file.
+static void testBestGate() {
+	const std::string toy = toyDataset(), dir = work + "/best_gate";
+	fs::remove_all(dir);
+	fs::create_directories(dir + "/ck");
+	auto opts = parseOptions({"--dataset", toy, "--output", dir + "/m.param.nam", "--checkpoint-dir", dir + "/ck", "--log-csv",
+	                          dir + "/ck/metrics.csv", "--threads", "2", "--widths", "8", "--batch-size", "8", "--crop-len", "8192",
+	                          "--holdout-frac", "0.2", "--steps-per-epoch", "10", "--epochs", "6", "--rollback-factor", "5",
+	                          "--best-gate-factor", "1.2", "--best-gate-scan-every", "2", "--export-gate-factor", "1.2",
+	                          "--export-gate-keep", "2"});
+	train(opts);
+	const std::string ev = readFile(dir + "/ck/metrics_events.csv");
+	check(ev.find("watch_scan") != std::string::npos, "best gate: scan events logged", 1, 1);
+	check(ev.find("export_gate_") != std::string::npos, "export gate: verdicts logged", 1, 1);
+}
+
 static void testAlign() {
 	uint32_t seed = 7;
 	const auto noise = [&](size_t n) {
@@ -856,7 +873,7 @@ int main(int argc, char** argv) {
 	    {"features", testFeatures}, {"reports", testReports}, {"feature_runs", testFeatureRuns},
 	    {"optim", testOptim}, {"schedule", testSchedule},   {"sampling", testSampling},
 	    {"export", testExport}, {"runs", testRuns},         {"resume", testResume}, {"resume-exp", testResumeExponential}, {"options", testOptions},
-	    {"align", testAlign}, {"guard", testGuardBudget}};
+	    {"align", testAlign}, {"guard", testGuardBudget}, {"bestgate", testBestGate}};
 	try {
 		const auto g = groups.find(group);
 		if (g == groups.end()) throw std::runtime_error("unknown group " + group);

@@ -137,6 +137,10 @@ Options parseOptions(const std::vector<std::string>& args) {
 	lng("--rollback-reset-epochs", o.rollbackResetEpochs);
 	dbl("--export-gate-factor", o.exportGateFactor);
 	lng("--export-gate-keep", o.exportGateKeep);
+	dbl("--best-gate-factor", o.bestGateFactor);
+	lng("--best-gate-scan-every", o.bestGateScanEvery);
+	lng("--best-gate-max-watch", o.bestGateMaxWatch);
+	str("--watch-combos", o.watchCombos);
 	dbl("--hard-crop-fraction", o.hardCropFraction);
 	dbl("--hard-crop-top", o.hardCropTop);
 	lng("--hard-crop-every", o.hardCropEvery);
@@ -303,7 +307,8 @@ Json Options::toJson() const {
 	j.set("stress_val_windows", stressValWindows).set("stress_val_combos", stressValCombos).set("stress_factor", stressFactor);
 	j.set("step_skip_factor", stepSkipFactor).set("rollback_spike_steps", rollbackSpikeSteps);
 	j.set("snapshot_calm_epochs", snapshotCalmEpochs).set("snapshot_keep", snapshotKeep)
-	 .set("rollback_reset_epochs", rollbackResetEpochs).set("export_gate_factor", exportGateFactor).set("export_gate_keep", exportGateKeep);
+	 .set("rollback_reset_epochs", rollbackResetEpochs).set("export_gate_factor", exportGateFactor).set("export_gate_keep", exportGateKeep)
+	 .set("best_gate_factor", bestGateFactor).set("best_gate_scan_every", bestGateScanEvery).set("best_gate_max_watch", bestGateMaxWatch);
 	j.set("hard_crop_fraction", hardCropFraction).set("hard_crop_top", hardCropTop).set("dump_weights_dir", dumpWeightsDir).set("probe_weights", probeWeights).set("probe_layers", probeLayers).set("learn_failures", learnFailures).set("learn_fraction", learnFraction).set("trace_weights", traceWeights).set("hard_crop_every", hardCropEvery).set("hard_crop_combos", hardCropCombos);
 	j.set("max_rollbacks", maxRollbacks).set("knob_boost", boost).set("init_from", initFrom).set("freeze_tiers", f);
 	return j;
@@ -342,6 +347,8 @@ std::string usageText() {
 	       "    every N epochs score a grid of training windows by the model's own ESR on M combinations, and start F of the\n"
 	       "    training crops inside the worst T of them (hard-example mining; nothing is assumed about the excitation)\n"
 	       "  --score-weights A.bin,B.bin,...: per-combination ESR of each raw weight file (from --dump-weights-dir), then exit\n"
+	       "  --best-gate-factor F (0) --best-gate-scan-every N (0) --best-gate-max-watch M (64) --watch-combos I,J,..: a new best must keep every watched\n"
+	       "    combination (rendered over the whole signal) within F x its validation ESR; every N epochs all combinations are scanned and those beyond F x the median are watched\n"
 	       "  --rollback-reset-epochs N (0): the rollback budget is the rollbacks since the last N healthy epochs, not the run total\n"
 	       "  --export-gate-factor F (0) --export-gate-keep K (8): export the newest of the last K bests whose per-combination ESR has none above F x the median\n"
 	       "  --snapshot-calm-epochs N (0)  --snapshot-keep K (1): snapshot only after N spike-free epochs; keep K, and a repeat\n"
