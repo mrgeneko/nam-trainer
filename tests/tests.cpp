@@ -372,6 +372,21 @@ static void testExport() {
 	writeFileAtomic(work + "/x.param.nam", got.dump());
 	const NamModel m = readNam(work + "/x.param.nam");
 	check(m.weights == fixtureModel(), "weights round-trip exactly through the file", 0, 0);
+
+	// --loudness-ref: the container and every submodel carry the widest tier's output RMS (dBFS) at all knobs 0.5, first second skipped
+	std::vector<float> ref(48000 * 3);
+	for (size_t i = 0; i < ref.size(); i++) ref[i] = 0.3f * std::sin(0.05f * static_cast<float>(i));
+	const Json withRef = exportNam(e, fixtureModel(), ds.config, ds.input, ref);
+	const auto weights = fixtureModel();
+	const auto out = e.render(1, weights[1], ref, std::vector<float>(e.layouts()[0].P, 0.5f));
+	double en = 0;
+	for (size_t i = 48000; i < out.size(); i++) en += static_cast<double>(out[i]) * out[i];
+	const double want_db = 10.0 * std::log10(en / static_cast<double>(out.size() - 48000));
+	const double top = withRef.at("metadata").at("loudness").asNumber();
+	check(std::fabs(top - want_db) < 2e-3, "loudness metadata is the measured level", top, want_db);
+	for (const auto& sub : withRef.at("config").at("submodels").items)
+		check(sub.at("model").at("metadata").at("loudness").asNumber() == top, "every submodel carries the same loudness", 0, 0);
+	check(got.at("metadata").at("loudness").asNumber() == -18.0, "no reference keeps the -18.0 placeholder", 0, 0);
 }
 
 // Ends an open-ended run the way a user does: touch STOP once metrics.csv holds `epochs` rows.

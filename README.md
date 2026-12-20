@@ -100,6 +100,11 @@ As in param_train.py: `--widths` (default 8; any list of widths from 1 to 32), `
 `--knob-boost`, `--per-tier-clip`, `--skip-nonfinite-grad`, the `--rollback-*` options with `--max-rollbacks`,
 `--init-from` (a `.ckpt` of this program) and `--freeze-tiers`.
 
+**Loudness metadata.** `--loudness-ref WAV` (a mono 48 kHz clip; the pipeline passes `reference/loudness_reference.wav`, a 30 s guitar-level
+excerpt at 0.3 V peak) makes the export write `loudness` as the widest tier's output RMS in dBFS at all knobs 0.5 on that clip (first second
+skipped), into the container and every submodel. Without it `loudness` stays the -18.0 placeholder, which makes the plugin's output
+normalization (gain = 10^((-18 - loudness)/20)) a no-op. Static (zero-knob) exports are unchanged.
+
 - Widths of 4, 8, 16 and 32 have kernels of their own width. Any other width runs in the next larger one with the
   extra channels held at zero, so it costs about as much as that width. 4 and 8 are unaffected.
 - `--cond-hidden` files are parametric `schema_version` 3 (`film+cond`). parametric-nam's Python loaders read them;

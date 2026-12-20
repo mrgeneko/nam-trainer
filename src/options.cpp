@@ -162,6 +162,7 @@ Options parseOptions(const std::vector<std::string>& args) {
 	dbl("--head-scale", o.headScale);
 	dbl("--lr-gamma", o.lrGamma);
 	str("--init-from", o.initFrom);
+	str("--loudness-ref", o.loudnessRef);
 	valued["--freeze-tiers"] = [&o](const std::string& v) { o.freezeTiers = split(v); };
 	valued["--knob-boost"] = [&o](const std::string& v) {
 		o.knobBoost.clear();

@@ -9,8 +9,10 @@
 
 namespace pnam {
 
+// loudnessRef: a mono reference clip (48 kHz). When given, the container's `loudness` metadata is the widest tier's output RMS in
+// dBFS at all knobs 0.5 on that clip (first second skipped); otherwise it stays the -18.0 placeholder.
 Json exportNam(Engine& engine, const std::vector<std::vector<float>>& weights, const Json& datasetConfig,
-               const std::vector<float>& input);
+               const std::vector<float>& input, const std::vector<float>& loudnessRef = {});
 
 // Static (zero-knob) models: a plain WaveNet .nam, as the official trainer writes it. The per-layer FiLM constants
 // (scale and shift, which with no knobs are plain parameters) are folded into the layer's conv weights, bias and input

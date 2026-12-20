@@ -57,8 +57,21 @@ double inputV0dbfs(const Json* circuit) {
 
 } // namespace
 
+
+// Output RMS in dBFS of tier `tier` on `ref` at the given knob values; -18.0 (the placeholder) when there is no usable clip.
+static double measureLoudness(Engine& engine, const std::vector<std::vector<float>>& weights, size_t tier,
+                              const std::vector<float>& ref, const std::vector<float>& knobs) {
+	constexpr size_t kWarmup = 48000;
+	if (ref.size() <= kWarmup + 4800) return -18.0;
+	const auto out = engine.render(static_cast<int>(tier), weights[tier], ref, knobs);
+	double e = 0;
+	for (size_t i = kWarmup; i < out.size(); i++) e += static_cast<double>(out[i]) * out[i];
+	e /= static_cast<double>(out.size() - kWarmup);
+	return e > 0 ? std::round(10.0 * std::log10(e) * 1000.0) / 1000.0 : -18.0;
+}
+
 Json exportNam(Engine& engine, const std::vector<std::vector<float>>& weights, const Json& config,
-               const std::vector<float>& input) {
+               const std::vector<float>& input, const std::vector<float>& loudnessRef) {
 	const auto& layouts = engine.layouts();
 	const int sampleRate = 48000;
 	const int P = layouts[0].P;
@@ -102,6 +115,7 @@ Json exportNam(Engine& engine, const std::vector<std::vector<float>>& weights, c
 
 	const std::vector<float> clip(input.begin(), input.begin() + std::min<size_t>(input.size(), sampleRate * 10));
 	const std::vector<float> mid(P, 0.5f);
+	const double loudnessDb = measureLoudness(engine, weights, layouts.size() - 1, loudnessRef, mid);
 
 	std::vector<Json> subs;
 	for (size_t i = 0; i < layouts.size(); i++) {
@@ -147,7 +161,7 @@ Json exportNam(Engine& engine, const std::vector<std::vector<float>>& weights, c
 			return j ? *j : dflt;
 		};
 		add("date", date);
-		add("loudness", Json(-18.0));
+		add("loudness", Json(loudnessDb));
 		add("gain", Json(gain));
 		add("input_level_dbu", inputLevel);
 		add("name", get("name", get("circuit", Json(""))));

@@ -63,6 +63,7 @@ struct Options {
 	std::string watchCombos;        // combinations watched from the start (comma-separated indices)
 	std::vector<std::pair<std::string, double>> knobBoost;
 	std::string initFrom;
+	std::string loudnessRef;   // --loudness-ref WAV: write the measured loudness (all knobs 0.5) into the exported .nam metadata
 	std::vector<std::string> freezeTiers;
 	bool staticMode = false, widthsGiven = false; // --static: a zero-knob model from input.wav + target.wav
 	long staticDelay = 0;

@@ -22,6 +22,7 @@
 
 #include "checkpoint.h"
 #include "profile.h"
+#include "audio_io.h"
 #include "dataset.h"
 #include "engine.h"
 #include "export.h"
@@ -801,13 +802,19 @@ struct Run {
 		return {total / plan.size(), esr};
 	}
 
+	std::vector<float> loudnessRef;   // --loudness-ref clip, read on first export
+
 	void writeNam(const Weights& w, const std::string& path) {
 		// param_train's export builds a fresh ParametricA2 to bake each spectral-norm tier into; its (discarded)
 		// initial values come from the generator the sampler also uses
 		for (int i = 0; i < nt; i++)
 			if (spectral[i].on()) initWeights(layouts[i], torch);
+		if (!opt.loudnessRef.empty() && loudnessRef.empty()) {
+			loudnessRef = readWav(opt.loudnessRef);
+			if (loudnessRef.empty()) std::fprintf(stderr, "WARNING: --loudness-ref %s is empty; loudness stays -18.0\n", opt.loudnessRef.c_str());
+		}
 		writeFileAtomic(path, (opt.staticMode ? exportStaticNam(*engine, w, ds->config, ds->input)
-		                                      : exportNam(*engine, w, ds->config, ds->input)).dump());
+		                                      : exportNam(*engine, w, ds->config, ds->input, loudnessRef)).dump());
 	}
 
 	Checkpoint checkpoint(long epoch) const {
