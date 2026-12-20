@@ -34,8 +34,21 @@ std::vector<double> paramSensitivity(Engine& engine, int tier, const std::vector
 	return result;
 }
 
+std::vector<double> targetEnergies(const Dataset& ds) {
+	constexpr long WARMUP = 48000;
+	const long n = ds.signalLength();
+	std::vector<double> e(static_cast<size_t>(ds.numCombos()), 0.0);
+	for (long c = 0; c < ds.numCombos(); c++) {
+		const float* target = ds.output(c);
+		double den = 0;
+		for (long t = WARMUP; t < n; t++) den += static_cast<double>(target[t] * target[t]);
+		e[static_cast<size_t>(c)] = den;
+	}
+	return e;
+}
+
 std::vector<double> perComboEsr(Engine& engine, int tier, const std::vector<float>& w, const Dataset& ds,
-                                const std::vector<long>& combos) {
+                                const std::vector<long>& combos, double minDen) {
 	constexpr long WARMUP = 48000;
 	const long n = ds.signalLength();
 	const std::vector<float> audio(ds.input.begin(), ds.input.begin() + n);
@@ -50,7 +63,7 @@ std::vector<double> perComboEsr(Engine& engine, int tier, const std::vector<floa
 			num += static_cast<double>(d * d);
 			den += static_cast<double>(target[t] * target[t]);
 		}
-		result.push_back(num / (den + 1e-12));
+		result.push_back(num / (std::max(den, minDen) + 1e-12));
 	}
 	return result;
 }

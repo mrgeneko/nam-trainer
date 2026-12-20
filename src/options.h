@@ -56,6 +56,7 @@ struct Options {
 	long exportGateKeep = 8;        // ... choosing among this many most recent bests
 	double bestGateFactor = 0;      // >0: a new best must keep every watched combination within factor x its validation ESR
 	long bestGateScanEvery = 0, bestGateMaxWatch = 64, bestGateWarmup = 0, bestGateGiveUp = 0;
+	double gateEnergyFloor = 0;  // the gates floor a combination's target energy at this fraction of the median, so a near-silent one is not flagged
 	double bestGateLrRelax = 0;  // the best gate's factor is x (1 + this x lr / initial lr): loose while the learning rate is high  // every N epochs scan all combinations and watch the bad ones; cap
 	std::string focusCombos;        // --focus-combos: combinations that make up --focus-fraction of the training crops (fine-tuning bad ones)
 	double focusFraction = 0;

@@ -16,8 +16,12 @@ std::vector<double> paramSensitivity(Engine& engine, int tier, const std::vector
 // ESR of every combination over its whole output, ignoring the first second
 std::vector<double> perComboEsr(Engine& engine, int tier, const std::vector<float>& w, const Dataset& ds);
 // the same for the listed combinations only
+// (minDen > 0: the target energy of a combination is floored at minDen, so a nearly silent combination is not flagged for
+// an error that is tiny in absolute terms)
 std::vector<double> perComboEsr(Engine& engine, int tier, const std::vector<float>& w, const Dataset& ds,
-                                const std::vector<long>& combos);
+                                const std::vector<long>& combos, double minDen = 0);
+// the energy (as in perComboEsr's denominator) of every combination's target
+std::vector<double> targetEnergies(const Dataset& ds);
 
 std::string pythonFloat(double v); // repr(float)
 std::string perComboSummary(const std::vector<std::string>& names, const std::vector<std::vector<double>>& knobs,

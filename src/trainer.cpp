@@ -4,6 +4,7 @@
 #include "trainer.h"
 
 #include <algorithm>
+#include <numeric>
 #include <optional>
 #include <future>
 #include <atomic>
@@ -112,6 +113,16 @@ struct Run {
 	std::vector<double> bestEsr;
 	std::vector<Weights> bestState; // the weights every tier ran on at tier i's best epoch
 	double gateLrRatio = 1;     // the learning rate now over the initial one, for --best-gate-lr-relax
+	double gateMinDenCache = -1;  // --gate-energy-floor x the median target energy (computed once)
+	double gateMinDen() {
+		if (opt.gateEnergyFloor <= 0) return 0;
+		if (gateMinDenCache < 0) {
+			std::vector<double> e = targetEnergies(*ds);
+			std::sort(e.begin(), e.end());
+			gateMinDenCache = opt.gateEnergyFloor * e[e.size() / 2];
+		}
+		return gateMinDenCache;
+	}
 	long gateRefusals = 0;       // consecutive epochs the best gate refused a new best
 	bool gateLifted = false;    // the gate gave up (--best-gate-give-up); cleared when the watched combinations pass again
 	std::deque<std::pair<long, Weights>> fullBests; // the last --export-gate-keep new bests of the full tier (epoch, weights), for the export gate
@@ -526,7 +537,9 @@ struct Run {
 	}
 	// scan every combination with the current weights; watch the ones beyond factor x the median (or non-finite)
 	void scanWatch(long epoch, const std::vector<float>& w, const std::vector<double>& esrNow, const std::vector<double>& stress) {
-		const std::vector<double> e = perComboEsr(*engine, full, w, *ds);
+		std::vector<long> all(static_cast<size_t>(ds->numCombos()));
+		std::iota(all.begin(), all.end(), 0L);
+		const std::vector<double> e = perComboEsr(*engine, full, w, *ds, all, gateMinDen());
 		std::vector<double> fin;
 		for (double v : e) if (std::isfinite(v)) fin.push_back(v);
 		std::sort(fin.begin(), fin.end());
@@ -545,7 +558,7 @@ struct Run {
 	}
 	// true if no watched combination is beyond factor x `valEsr` (or non-finite) with weights w; why names the worst
 	bool watchOk(const std::vector<float>& w, double valEsr, std::string& why) {
-		const std::vector<double> e = perComboEsr(*engine, full, w, *ds, watch);
+		const std::vector<double> e = perComboEsr(*engine, full, w, *ds, watch, gateMinDen());
 		const double factor = opt.bestGateFactor * (1.0 + opt.bestGateLrRelax * gateLrRatio);
 		const double limit = factor * std::max(valEsr, 1e-3);
 		long worst = -1;
@@ -1397,7 +1410,9 @@ int train(Options options) {
 		long pick = -1, pickBad = std::numeric_limits<long>::max();
 		for (long k = static_cast<long>(run.fullBests.size()) - 1; k >= 0; k--) {
 			const auto& [ep, w] = run.fullBests[k];
-			std::vector<double> esr = perComboEsr(*run.engine, full, w[full], ds);
+			std::vector<long> allC(static_cast<size_t>(ds.numCombos()));
+			std::iota(allC.begin(), allC.end(), 0L);
+			std::vector<double> esr = perComboEsr(*run.engine, full, w[full], ds, allC, run.gateMinDen());
 			std::vector<double> fin;
 			for (double e : esr) if (std::isfinite(e)) fin.push_back(e);
 			std::sort(fin.begin(), fin.end());
