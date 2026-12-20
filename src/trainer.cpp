@@ -509,6 +509,28 @@ struct Run {
 		f.flush();
 	}
 
+	// --score-weights: the end-of-run per-combination ESR check on each listed raw weight file
+	void scoreWeights(const std::string& spec) {
+		for (size_t p = 0; p < spec.size();) {
+			const size_t q = spec.find(',', p);
+			const std::string path = spec.substr(p, q == std::string::npos ? q : q - p);
+			p = q == std::string::npos ? spec.size() : q + 1;
+			std::ifstream f(path, std::ios::binary);
+			if (!f) throw std::runtime_error("cannot read " + path);
+			std::vector<float> w(model[0].size());
+			f.read(reinterpret_cast<char*>(w.data()), static_cast<std::streamsize>(w.size() * sizeof(float)));
+			if (!f) throw std::runtime_error(path + ": wrong size for this model");
+			std::vector<double> esr = perComboEsr(*engine, 0, w, *ds), fin;
+			for (double e : esr) if (std::isfinite(e)) fin.push_back(e);
+			std::sort(fin.begin(), fin.end());
+			long gt1 = 0, gt10 = 0;
+			for (double e : esr) { gt1 += !(e <= 1); gt10 += !(e <= 10); }
+			std::printf("%-44s median %.4g  max %.4g  >1: %ld  >10: %ld  non-finite: %zu  (of %zu)\n", path.c_str(),
+			            fin.empty() ? 0.0 : fin[fin.size() / 2], fin.empty() ? 0.0 : fin.back(), gt1, gt10, esr.size() - fin.size(), esr.size());
+			std::fflush(stdout);
+		}
+	}
+
 	// --probe-weights: validation and stress ESR along the line A -> B, and with one layer's tensors taken from B (or A)
 	void probe(const std::string& spec) {
 		const size_t comma = spec.find(',');
@@ -1082,6 +1104,10 @@ int train(Options options) {
 		if (header) run.traceHeader(traceLog);
 	}
 
+	if (!opt.scoreWeights.empty()) {
+		run.scoreWeights(opt.scoreWeights);
+		return 0;
+	}
 	if (!opt.probeWeights.empty()) {
 		run.probe(opt.probeWeights);
 		return 0;

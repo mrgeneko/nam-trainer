@@ -141,6 +141,7 @@ Options parseOptions(const std::vector<std::string>& args) {
 	dbl("--hard-crop-top", o.hardCropTop);
 	lng("--hard-crop-every", o.hardCropEvery);
 	str("--dump-weights-dir", o.dumpWeightsDir);
+	str("--score-weights", o.scoreWeights);
 	str("--probe-weights", o.probeWeights);
 	str("--probe-layers", o.probeLayers);
 	lng("--learn-failures", o.learnFailures);
@@ -340,6 +341,7 @@ std::string usageText() {
 	       "  --hard-crop-fraction F (0=off)  --hard-crop-top T (0.05)  --hard-crop-every N (10)  --hard-crop-combos M (16):\n"
 	       "    every N epochs score a grid of training windows by the model's own ESR on M combinations, and start F of the\n"
 	       "    training crops inside the worst T of them (hard-example mining; nothing is assumed about the excitation)\n"
+	       "  --score-weights A.bin,B.bin,...: per-combination ESR of each raw weight file (from --dump-weights-dir), then exit\n"
 	       "  --rollback-reset-epochs N (0): the rollback budget is the rollbacks since the last N healthy epochs, not the run total\n"
 	       "  --export-gate-factor F (0) --export-gate-keep K (8): export the newest of the last K bests whose per-combination ESR has none above F x the median\n"
 	       "  --snapshot-calm-epochs N (0)  --snapshot-keep K (1): snapshot only after N spike-free epochs; keep K, and a repeat\n"

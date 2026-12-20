@@ -46,7 +46,7 @@ struct Options {
 	double stepSkipFactor = 0;                       // skip an update whose loss is above this x the running median
 	long rollbackSpikeSteps = 0;                     // an epoch with this many spiked steps counts as diverged
 	double hardCropFraction = 0, hardCropTop = 0.05;  // this share of training crops starts in the hardest `top` windows
-	std::string dumpWeightsDir, probeWeights, probeLayers;
+	std::string dumpWeightsDir, probeWeights, probeLayers, scoreWeights;
 	long learnFailures = 0;      // keep this many failed validation crops as pinned crops and stress checks
 	double learnFraction = 0.1;  // share of the training crops replaced by them  // --dump-weights-dir DIR; --probe-weights A.bin,B.bin
 	long hardCropEvery = 10, hardCropCombos = 16;     // re-pick them every N epochs, scored on M combinations
