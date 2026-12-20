@@ -341,6 +341,8 @@ std::vector<Crop> planTrainEpoch(const Dataset& ds, const std::vector<long>& tra
 	for (auto& c : plan) {
 		c.combo = trainIdx[sampler.below(static_cast<uint32_t>(trainIdx.size()))] % ds.numCombos();
 		c.start = randomStart(ds, numpy);
+		if (ds.focusFraction() > 0 && numpy.randint(1000000u) < static_cast<uint32_t>(ds.focusFraction() * 1e6))
+			c.combo = ds.focus()[numpy.randint(static_cast<uint32_t>(ds.focus().size()))];
 		if (ds.pinnedFraction() > 0 && numpy.randint(1000000u) < static_cast<uint32_t>(ds.pinnedFraction() * 1e6)) {
 			ds.notePinnedDrawn();
 			const Crop& p = ds.pinned()[numpy.randint(static_cast<uint32_t>(ds.pinned().size()))];

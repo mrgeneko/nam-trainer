@@ -1155,6 +1155,18 @@ int train(Options options) {
 	}
 
 	if (opt.bestGateFactor > 0) run.watchInit();
+	if (opt.focusFraction > 0 && !opt.focusCombos.empty()) {
+		std::vector<long> focus;
+		for (size_t p = 0; p < opt.focusCombos.size();) {
+			const size_t q = opt.focusCombos.find(',', p);
+			const long c = std::stol(opt.focusCombos.substr(p, q == std::string::npos ? q : q - p));
+			p = q == std::string::npos ? opt.focusCombos.size() : q + 1;
+			if (c < 0 || c >= ds.numCombos()) throw std::runtime_error("--focus-combos: no combination " + std::to_string(c));
+			focus.push_back(c);
+		}
+		run.ds->setFocus(focus, opt.focusFraction);
+		std::fprintf(stderr, "Focus: %.0f%% of the training crops come from %zu combination(s)\n", opt.focusFraction * 100, focus.size());
+	}
 	if (!opt.scoreWeights.empty()) {
 		run.scoreWeights(opt.scoreWeights);
 		return 0;

@@ -828,11 +828,12 @@ static void testBestGate() {
 	                          dir + "/ck/metrics.csv", "--threads", "2", "--widths", "8", "--batch-size", "8", "--crop-len", "8192",
 	                          "--holdout-frac", "0.2", "--steps-per-epoch", "10", "--epochs", "6", "--rollback-factor", "5",
 	                          "--best-gate-factor", "1.2", "--best-gate-scan-every", "2", "--best-gate-warmup", "1", "--best-gate-lr-relax", "3", "--best-gate-give-up", "2", "--export-gate-factor", "1.2",
-	                          "--export-gate-keep", "2"});
+	                          "--export-gate-keep", "2", "--focus-combos", "0,1", "--focus-fraction", "0.5"});
 	train(opts);
 	const std::string ev = readFile(dir + "/ck/metrics_events.csv");
 	check(ev.find("watch_scan") != std::string::npos, "best gate: scan events logged", 1, 1);
 	check(ev.find("export_gate_") != std::string::npos, "export gate: verdicts logged", 1, 1);
+	// focus draws: 50% of crops from combinations 0 and 1 (the run completes; the draw itself is checked in the sampler below)
 }
 
 static void testAlign() {

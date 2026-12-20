@@ -46,6 +46,10 @@ public:
 	// +-crop/8 samples. The trainer fills them with the validation crops that failed. Off (and no RNG draw) when empty.
 	void setPinned(std::vector<Crop> crops, double fraction) { pinned_ = std::move(crops); pinnedFrac_ = pinned_.empty() ? 0 : fraction; }
 	const std::vector<Crop>& pinned() const { return pinned_; }
+	// --focus-combos: this fraction of the training crops is drawn from these combinations (random start), for fine-tuning a few bad ones
+	void setFocus(std::vector<long> combos, double fraction) { focus_ = std::move(combos); focusFrac_ = focus_.empty() ? 0 : fraction; }
+	const std::vector<long>& focus() const { return focus_; }
+	double focusFraction() const { return focusFrac_; }
 	void notePinnedDrawn() const { pinnedDrawn_++; }
 	long takePinnedDrawn() const { const long v = pinnedDrawn_; pinnedDrawn_ = 0; return v; }  // draws since the last call
 	double pinnedFraction() const { return pinnedFrac_; }
@@ -75,6 +79,8 @@ private:
 	std::vector<long> cum_;
 	std::vector<long> hard_;
 	std::vector<Crop> pinned_;
+	std::vector<long> focus_;
+	double focusFrac_ = 0;
 	mutable long pinnedDrawn_ = 0;
 	double pinnedFrac_ = 0;
 	double hardFrac_ = 0;

@@ -144,6 +144,8 @@ Options parseOptions(const std::vector<std::string>& args) {
 	lng("--best-gate-give-up", o.bestGateGiveUp);
 	dbl("--best-gate-lr-relax", o.bestGateLrRelax);
 	str("--watch-combos", o.watchCombos);
+	str("--focus-combos", o.focusCombos);
+	dbl("--focus-fraction", o.focusFraction);
 	dbl("--hard-crop-fraction", o.hardCropFraction);
 	dbl("--hard-crop-top", o.hardCropTop);
 	lng("--hard-crop-every", o.hardCropEvery);
@@ -311,7 +313,7 @@ Json Options::toJson() const {
 	j.set("step_skip_factor", stepSkipFactor).set("rollback_spike_steps", rollbackSpikeSteps);
 	j.set("snapshot_calm_epochs", snapshotCalmEpochs).set("snapshot_keep", snapshotKeep)
 	 .set("rollback_reset_epochs", rollbackResetEpochs).set("export_gate_factor", exportGateFactor).set("export_gate_keep", exportGateKeep)
-	 .set("best_gate_factor", bestGateFactor).set("best_gate_scan_every", bestGateScanEvery).set("best_gate_max_watch", bestGateMaxWatch).set("best_gate_warmup", bestGateWarmup).set("best_gate_give_up", bestGateGiveUp).set("best_gate_lr_relax", bestGateLrRelax);
+	 .set("best_gate_factor", bestGateFactor).set("best_gate_scan_every", bestGateScanEvery).set("best_gate_max_watch", bestGateMaxWatch).set("best_gate_warmup", bestGateWarmup).set("best_gate_give_up", bestGateGiveUp).set("best_gate_lr_relax", bestGateLrRelax).set("focus_combos", focusCombos).set("focus_fraction", focusFraction);
 	j.set("hard_crop_fraction", hardCropFraction).set("hard_crop_top", hardCropTop).set("dump_weights_dir", dumpWeightsDir).set("probe_weights", probeWeights).set("probe_layers", probeLayers).set("learn_failures", learnFailures).set("learn_fraction", learnFraction).set("trace_weights", traceWeights).set("hard_crop_every", hardCropEvery).set("hard_crop_combos", hardCropCombos);
 	j.set("max_rollbacks", maxRollbacks).set("knob_boost", boost).set("init_from", initFrom).set("freeze_tiers", f);
 	return j;
@@ -350,6 +352,7 @@ std::string usageText() {
 	       "    every N epochs score a grid of training windows by the model's own ESR on M combinations, and start F of the\n"
 	       "    training crops inside the worst T of them (hard-example mining; nothing is assumed about the excitation)\n"
 	       "  --score-weights A.bin,B.bin,...: per-combination ESR of each raw weight file (from --dump-weights-dir), then exit\n"
+	       "  --focus-combos I,J,.. --focus-fraction F (0): F of the training crops come from those combinations (fine-tune a few bad ones)\n"
 	       "  --best-gate-factor F (0) --best-gate-scan-every N (0) --best-gate-max-watch M (64) --best-gate-warmup E (0: refuse nothing up to epoch E) --best-gate-lr-relax K (0: the factor is x (1 + K x lr / initial lr), so it tightens as the learning rate decays) --best-gate-give-up N (0: after N epochs in a row of refusals accept bests again, with a warning, until the watched combinations pass) --watch-combos I,J,..: a new best must keep every watched\n"
 	       "    combination (rendered over the whole signal) within F x its validation ESR; every N epochs all combinations are scanned and those beyond F x the median are watched\n"
 	       "  --rollback-reset-epochs N (0): the rollback budget is the rollbacks since the last N healthy epochs, not the run total\n"
