@@ -111,6 +111,9 @@ struct Run {
 	std::vector<Spectral> spectral;
 	std::vector<double> bestEsr;
 	std::vector<Weights> bestState; // the weights every tier ran on at tier i's best epoch
+	double gateLrRatio = 1;     // the learning rate now over the initial one, for --best-gate-lr-relax
+	long gateRefusals = 0;       // consecutive epochs the best gate refused a new best
+	bool gateLifted = false;    // the gate gave up (--best-gate-give-up); cleared when the watched combinations pass again
 	std::deque<std::pair<long, Weights>> fullBests; // the last --export-gate-keep new bests of the full tier (epoch, weights), for the export gate
 	DivergenceGuard guard;
 	long skippedSteps = 0;
@@ -543,7 +546,8 @@ struct Run {
 	// true if no watched combination is beyond factor x `valEsr` (or non-finite) with weights w; why names the worst
 	bool watchOk(const std::vector<float>& w, double valEsr, std::string& why) {
 		const std::vector<double> e = perComboEsr(*engine, full, w, *ds, watch);
-		const double limit = opt.bestGateFactor * std::max(valEsr, 1e-3);
+		const double factor = opt.bestGateFactor * (1.0 + opt.bestGateLrRelax * gateLrRatio);
+		const double limit = factor * std::max(valEsr, 1e-3);
 		long worst = -1;
 		double worstEsr = 0;
 		for (size_t k = 0; k < e.size(); k++)
@@ -1214,13 +1218,26 @@ int train(Options options) {
 				                     "unhealthy; not kept\n", epoch, run.wlabel[i].c_str(), esr[i], stress[i]);
 				continue;
 			}
-			if (i == full && opt.bestGateFactor > 0 && !run.watch.empty()) {
+			if (i == full && opt.bestGateFactor > 0 && !run.watch.empty() && epoch > opt.bestGateWarmup) {
 				std::string why;
-				if (!run.watchOk(run.effective()[i], esr[i], why)) {
-					std::fprintf(stderr, "  [watch] epoch %ld: %s val ESR %.6f would be a new best but %s; not kept\n", epoch,
-					             run.wlabel[i].c_str(), esr[i], why.c_str());
-					run.logEvent(epoch, "best_rejected", esr, stress, -1, why);
-					continue;
+				run.gateLrRatio = std::clamp(run.sched.lastLr[0] / std::max(opt.lr, 1e-30), 0.0, 1.0);
+				if (run.watchOk(run.effective()[i], esr[i], why)) {
+					run.gateRefusals = 0;
+					run.gateLifted = false;
+				} else if (!run.gateLifted) {
+					run.gateRefusals++;
+					if (opt.bestGateGiveUp > 0 && run.gateRefusals >= opt.bestGateGiveUp) {
+						run.gateLifted = true;
+						std::fprintf(stderr, "WARNING: epoch %ld: the best gate refused %ld epochs in a row (%s); accepting new bests "
+						                     "again until the watched combinations pass. The export gate will say whether any best is clean.\n",
+						             epoch, run.gateRefusals, why.c_str());
+						run.logEvent(epoch, "best_gate_lifted", esr, stress, -1, why);
+					} else {
+						std::fprintf(stderr, "  [watch] epoch %ld: %s val ESR %.6f would be a new best but %s; not kept\n", epoch,
+						             run.wlabel[i].c_str(), esr[i], why.c_str());
+						run.logEvent(epoch, "best_rejected", esr, stress, -1, why);
+						continue;
+					}
 				}
 			}
 			run.bestEsr[i] = esr[i];

@@ -55,7 +55,8 @@ struct Options {
 	double exportGateFactor = 0;    // >0: export the newest best whose per-combination ESR has none above factor x the median
 	long exportGateKeep = 8;        // ... choosing among this many most recent bests
 	double bestGateFactor = 0;      // >0: a new best must keep every watched combination within factor x its validation ESR
-	long bestGateScanEvery = 0, bestGateMaxWatch = 64;  // every N epochs scan all combinations and watch the bad ones; cap
+	long bestGateScanEvery = 0, bestGateMaxWatch = 64, bestGateWarmup = 0, bestGateGiveUp = 0;
+	double bestGateLrRelax = 0;  // the best gate's factor is x (1 + this x lr / initial lr): loose while the learning rate is high  // every N epochs scan all combinations and watch the bad ones; cap
 	std::string watchCombos;        // combinations watched from the start (comma-separated indices)
 	std::vector<std::pair<std::string, double>> knobBoost;
 	std::string initFrom;

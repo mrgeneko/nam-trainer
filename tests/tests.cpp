@@ -827,7 +827,7 @@ static void testBestGate() {
 	auto opts = parseOptions({"--dataset", toy, "--output", dir + "/m.param.nam", "--checkpoint-dir", dir + "/ck", "--log-csv",
 	                          dir + "/ck/metrics.csv", "--threads", "2", "--widths", "8", "--batch-size", "8", "--crop-len", "8192",
 	                          "--holdout-frac", "0.2", "--steps-per-epoch", "10", "--epochs", "6", "--rollback-factor", "5",
-	                          "--best-gate-factor", "1.2", "--best-gate-scan-every", "2", "--export-gate-factor", "1.2",
+	                          "--best-gate-factor", "1.2", "--best-gate-scan-every", "2", "--best-gate-warmup", "1", "--best-gate-lr-relax", "3", "--best-gate-give-up", "2", "--export-gate-factor", "1.2",
 	                          "--export-gate-keep", "2"});
 	train(opts);
 	const std::string ev = readFile(dir + "/ck/metrics_events.csv");
