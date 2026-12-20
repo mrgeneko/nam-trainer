@@ -107,6 +107,43 @@ As in param_train.py: `--widths` (default 8; any list of widths from 1 to 32), `
 - Other widths and `--spectral-norm` runs write ordinary schema_version 1 files.
 - The divergence guard's snapshot and counters are not stored in checkpoints (nor are they in param_train).
 
+### Stability and diagnostics options
+
+All of these are off unless a value is given; `pnam-train --help` has the exact spellings and defaults. Validation sees the
+whole signal's average, so a few combinations can run away (ESR in the millions) while validation reads normal; these
+options exist to catch that, and the per-combination ESR table (`per_combo_esr_w<N>.csv`, written at the end of a run)
+is how to see it.
+
+- **Step guard.** `--step-skip-factor K` skips an update whose loss is above K times the running median of recent steps
+  (logged as `step_skipped`). `--rollback-spike-steps N` counts an epoch with N or more skipped steps as diverged.
+- **Rollback guard.** `--rollback-factor F` (with `--rollback-every`, `--rollback-patience`, `--rollback-lr-scale`,
+  `--max-rollbacks`) restores the last good snapshot when validation or stress validation goes beyond F times the best.
+  `--rollback-reset-epochs N` makes the budget count rollbacks since the last N healthy epochs instead of the run total.
+  `--snapshot-calm-epochs N` and `--snapshot-keep K` take a snapshot only after N spike-free epochs and keep K of them, so
+  a repeated divergence steps back to an older one. On Dumble, retries that restore the same weights fail again 80-100%
+  of the time, so rollbacks recover from a bad stretch but do not remove a defect that is in the weights.
+- **Stress validation.** `--stress-val-windows N`, `--stress-val-combos M`, `--stress-factor F`: also validate on the N
+  loudest windows of M combinations; a non-finite or beyond-factor result blocks new bests and snapshots.
+- **Learned crops.** `--learn-failures N` with `--learn-fraction F`: when validation diverges, keep its N worst
+  (combination, start) crops and start F of the training crops there.
+- **Hard crops.** `--hard-crop-*`: periodically score a grid of training windows and oversample the worst ones.
+- **Export gate.** `--export-gate-factor F --export-gate-keep K`: at the end of a run, score the last K bests per
+  combination and export the newest with no combination above F times the median ESR. If none passes it exports the one
+  with the fewest combinations beyond the gate and prints a WARNING; it never refuses to export.
+- **Best gate.** `--best-gate-factor F --best-gate-scan-every N --best-gate-max-watch M --watch-combos I,J`: every N epochs
+  all combinations are rendered over the whole signal and those beyond F times the median are watched; a new best is
+  refused while any watched combination is beyond F times the validation ESR. Three options soften it:
+  `--best-gate-warmup E` (refuse nothing up to epoch E), `--best-gate-lr-relax K` (the factor is F x (1 + K x lr / initial lr),
+  loose while the learning rate is high and tightening as it decays) and `--best-gate-give-up N` (after N refused epochs
+  in a row accept bests again, with a warning and a `best_gate_lifted` event, until the watched combinations pass). Without
+  give-up, a combination that never recovers refuses every best for the rest of the run.
+- **Fine-tuning a few bad combinations.** `--init-from CKPT` with `--focus-combos I,J,.. --focus-fraction F` draws F of the
+  training crops from the listed combinations (random start). The indices are rows of `per_combo_esr_w<N>.csv`.
+- **Scoring weights.** `--dump-weights-dir DIR` writes each epoch's raw weights; `--score-weights A.bin,B.bin` prints the
+  per-combination ESR summary of each file and exits (no training).
+- **Logs.** `<log-csv stem>_events.csv` has one row per event (rollback, step_back, step_skipped, snapshot, learn,
+  watch_scan, best_rejected, best_gate_lifted, export_gate_pass/fail); `--trace-weights` adds a per-epoch weight-norm trace.
+
 Quick end-to-end check on a tiny synthetic dataset (a few seconds):
 
     ctest --test-dir build -R end_to_end --output-on-failure
