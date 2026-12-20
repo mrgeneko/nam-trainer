@@ -843,6 +843,19 @@ static void testBestGate() {
 	check(ev.find("watch_scan") != std::string::npos, "best gate: scan events logged", 1, 1);
 	check(ev.find("export_gate_") != std::string::npos, "export gate: verdicts logged", 1, 1);
 	// focus draws: 50% of crops from combinations 0 and 1 (the run completes; the draw itself is checked in the sampler below)
+
+	// give-up: a gate no combination can satisfy (factor 1e-6 on a watched combination) refuses, then lifts after 2 refusals
+	const std::string dir2 = work + "/best_gate_giveup";
+	fs::remove_all(dir2);
+	fs::create_directories(dir2 + "/ck");
+	auto opts2 = parseOptions({"--dataset", toy, "--output", dir2 + "/m.param.nam", "--checkpoint-dir", dir2 + "/ck", "--log-csv",
+	                           dir2 + "/ck/metrics.csv", "--threads", "2", "--widths", "8", "--batch-size", "8", "--crop-len", "8192",
+	                           "--holdout-frac", "0.2", "--steps-per-epoch", "10", "--epochs", "10", "--best-gate-factor", "1e-6",
+	                           "--rollback-factor", "5", "--watch-combos", "0", "--best-gate-give-up", "2"});
+	train(opts2);
+	const std::string ev2 = readFile(dir2 + "/ck/metrics_events.csv");
+	check(ev2.find("best_rejected") != std::string::npos, "give-up: a refusal is logged first", 1, 1);
+	check(ev2.find("best_gate_lifted") != std::string::npos, "give-up: the gate lifts after the refusals", 1, 1);
 }
 
 static void testAlign() {
