@@ -91,7 +91,7 @@ include(CTest)
 if(BUILD_TESTING)
   add_executable(pnam-tests tests/tests.cpp)
   target_link_libraries(pnam-tests PRIVATE pnam)
-  foreach(group model loss init rng features reports feature_runs optim schedule sampling export runs resume options align guard bestgate)
+  foreach(group model loss init rng features reports feature_runs optim schedule plateau sampling export runs resume options align guard bestgate)
     add_test(NAME ${group} COMMAND pnam-tests ${group} ${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures
              $<TARGET_FILE:pnam-toy-dataset> ${CMAKE_CURRENT_BINARY_DIR}/test_work_${group})
   endforeach()

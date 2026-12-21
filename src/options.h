@@ -16,6 +16,11 @@ struct Options {
 	double restartDecay = 0.97;
 	long staleCycles = 0; bool staleCyclesGiven = false;
 	long staleEpochs = 0; bool staleEpochsGiven = false;
+	// --plateau-gain G: stop once the best validation ESR improved by less than G (a fraction, e.g. 0.025) over the last
+	// --plateau-window epochs (0 = 12% of --epochs), only after --plateau-arm-epoch epochs (-1 = half of --epochs) and
+	// once the learning rate is below --plateau-arm-lr x its initial value. 0 = off.
+	double plateauGain = 0, plateauArmLr = 0.2;
+	long plateauWindow = 0, plateauArmEpoch = -1;
 	long batchSize = 16;
 	double lr = 3e-4, filmLrMult = 5.0;
 	long cropLen = 44100, stepsPerEpoch = 50;

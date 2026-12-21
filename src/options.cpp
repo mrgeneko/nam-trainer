@@ -82,6 +82,10 @@ Options parseOptions(const std::vector<std::string>& args) {
 	dbl("--restart-decay", o.restartDecay);
 	lng("--stale-cycles", o.staleCycles, &o.staleCyclesGiven);
 	lng("--stale-epochs", o.staleEpochs, &o.staleEpochsGiven);
+	dbl("--plateau-gain", o.plateauGain);
+	lng("--plateau-window", o.plateauWindow);
+	lng("--plateau-arm-epoch", o.plateauArmEpoch);
+	dbl("--plateau-arm-lr", o.plateauArmLr);
 	lng("--batch-size", o.batchSize);
 	dbl("--lr", o.lr);
 	dbl("--film-lr-mult", o.filmLrMult);
@@ -329,6 +333,8 @@ std::string usageText() {
 	       "  --steps-per-epoch N (50)  --lr (3e-4)   --film-lr-mult (5)       --clip-norm (1.0)\n"
 	       "  --restart-period (50)  --restart-mult (2)  --restart-max-period (1200)  --restart-decay (0.97)\n"
 	       "  --restart-lr-floor (1e-6)  --stale-cycles  --stale-epochs\n"
+	       "  --plateau-gain G (0 = off)  stop when the best val ESR gained < G (e.g. 0.025 = 2.5%) over the last --plateau-window epochs\n"
+	       "  --plateau-window N (12% of --epochs, min 20)  --plateau-arm-epoch N (half of --epochs)  --plateau-arm-lr F (0.2: lr/initial must be below F)\n"
 	       "  --holdout-frac (0.1)  --val-split (0.05)  --val-passes (4)  --fixed-val-windows  --grid-sampling (static: shuffled non-overlapping crops, as nam-full)  --repeats\n"
 	       "  --loss esr|mse  --pre-emph (0.85)  --esr-floor (0.05)  --mrstft-weight (0.1)  --seed (42)\n"
 	       "  --checkpoint-dir DIR  --resume CKPT  --log-csv PATH  --[no-]cycle-checkpoints\n"

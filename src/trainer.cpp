@@ -1200,6 +1200,14 @@ int train(Options options) {
 	const auto t0 = std::chrono::steady_clock::now();
 	long epoch = startEpoch - 1, completed = 0, staleCycles = 0, staleEpochs = 0;
 	bool cycleImproved = false, autoStop = false, stopped = false;
+	std::vector<double> bestHist; // best validation ESR of the widest tier after each epoch, for the plateau rule
+	const long planned = openEnded ? 0 : opt.epochs;
+	const PlateauRule plateauRule = resolvePlateauRule(opt.plateauGain, opt.plateauWindow, opt.plateauArmEpoch, opt.plateauArmLr, planned);
+	if (opt.plateauGain > 0 && plateauRule.window <= 0)
+		std::fprintf(stderr, "  --plateau-gain needs --plateau-window on an open-ended run; the plateau rule is off.\n");
+	else if (opt.plateauGain > 0)
+		std::fprintf(stderr, "  plateau rule: stop when the best ESR gains < %.2f%% over %ld epochs, armed from epoch %ld once lr <= %.0f%% of its start\n",
+		             100 * opt.plateauGain, plateauRule.window, plateauRule.armEpoch, 100 * plateauRule.armLrFrac);
 	while (true) {
 		epoch++;
 		if (!openEnded && epoch > opt.epochs) break;
@@ -1372,7 +1380,22 @@ int train(Options options) {
 			std::fprintf(stderr, "[stop] %ld consecutive epochs without a new best.\n", opt.staleEpochs);
 			autoStop = true;
 		}
-		if (openEnded && autoStop) break;
+		bestHist.push_back(run.bestState[full].empty() ? 1e30 : run.bestEsr[full]);
+		if (opt.plateauGain > 0 && plateauRule.window > 0 && !autoStop && !run.bestState[full].empty()) {
+			const double lr0 = run.adam.initialLr[0];
+			const PlateauVerdict pv = checkPlateau(plateauRule, bestHist, lr0 > 0 ? lrNow / lr0 : 1.0);
+			if (pv.fire) {
+				char buf[256];
+				std::snprintf(buf, sizeof buf, "best ESR %.6f gained %.2f%% over the last %ld epochs (< %.2f%%) at lr %.2e",
+				              run.bestEsr[full], 100 * pv.gain, plateauRule.window, 100 * opt.plateauGain, lrNow);
+				const std::string why = buf;
+				std::fprintf(stderr, "[stop] plateau: %s.\n", why.c_str());
+				run.logEvent(epoch, "plateau_stop", {}, {}, -1, why);
+				autoStop = true;
+				stopped = true;
+			}
+		}
+		if (autoStop && (openEnded || stopped)) break;
 		if ((openEnded || epoch < opt.epochs) && shouldStop(opt.checkpointDir)) {
 			stopped = true;
 			if (!openEnded)

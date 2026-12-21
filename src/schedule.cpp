@@ -104,4 +104,27 @@ StaleResult resolveStaleRules(bool cyclesGiven, long cycles, bool epochsGiven, l
 	return r;
 }
 
+
+PlateauRule resolvePlateauRule(double minGain, long window, long armEpoch, double armLrFrac, long planned) {
+	PlateauRule r;
+	r.minGain = minGain;
+	r.armLrFrac = armLrFrac;
+	r.window = window > 0 ? window : (planned > 0 ? std::max(20L, static_cast<long>(planned * 0.12 + 0.5)) : 0);
+	r.armEpoch = armEpoch >= 0 ? armEpoch : (planned > 0 ? planned / 2 : 0);
+	return r;
+}
+
+PlateauVerdict checkPlateau(const PlateauRule& r, const std::vector<double>& best, double lrFrac) {
+	PlateauVerdict v;
+	const long n = static_cast<long>(best.size());
+	if (r.minGain <= 0 || r.window <= 0 || n <= r.window) return v;
+	if (n < r.armEpoch || lrFrac > r.armLrFrac) return v;
+	v.armed = true;
+	const double old = best[n - 1 - r.window], now = best[n - 1];
+	if (!(old > 0)) return v;
+	v.gain = (old - now) / old;
+	v.fire = v.gain < r.minGain;
+	return v;
+}
+
 } // namespace pnam

@@ -3,6 +3,7 @@
 // early-restart / cycle-cap / ceiling-decay helpers, and CosineAnnealingLR (fixed --epochs).
 #pragma once
 #include <string>
+#include <vector>
 
 #include "optim.h"
 
@@ -32,5 +33,16 @@ struct CapResult { long value = 0; std::string notice, error; };
 CapResult resolveRestartMaxPeriod(bool given, long requested, long restartPeriod, long restartMult);
 struct StaleResult { long cycles = 0, epochs = 0; std::string notice; };
 StaleResult resolveStaleRules(bool cyclesGiven, long cycles, bool epochsGiven, long epochs, long maxPeriod);
+
+// The relative-gain plateau rule (--plateau-gain). `best` is the best validation ESR so far after each completed epoch
+// (best[0] = epoch 1), `lrFrac` the current learning rate over the initial one.
+struct PlateauRule { double minGain = 0; long window = 0; long armEpoch = 0; double armLrFrac = 0.2; };
+struct PlateauVerdict { bool fire = false; bool armed = false; double gain = 0; };
+// window: 0 -> 12% of the planned epochs (at least 20); armEpoch: < 0 -> half the planned epochs. `planned` = 0 means an
+// open-ended run, which has no planned length: it needs an explicit window and arms at once.
+PlateauRule resolvePlateauRule(double minGain, long window, long armEpoch, double armLrFrac, long planned);
+// Fires when the run is armed (epoch >= armEpoch and lrFrac <= armLrFrac) and the best ESR improved by less than minGain
+// (a fraction of the best `window` epochs ago) over the last `window` epochs.
+PlateauVerdict checkPlateau(const PlateauRule& r, const std::vector<double>& best, double lrFrac);
 
 } // namespace pnam

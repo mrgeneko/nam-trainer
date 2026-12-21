@@ -224,6 +224,28 @@ static void testOptim() {
 	}
 }
 
+static void testPlateau() {
+	// a curve that decays then flattens: best[i] = 0.01 + 0.09 * exp(-i/60), a run of 800 planned epochs
+	auto curve = [](long n) {
+		std::vector<double> b;
+		for (long i = 0; i < n; i++) b.push_back(0.01 + 0.09 * std::exp(-i / 60.0));
+		return b;
+	};
+	const PlateauRule r = resolvePlateauRule(0.025, 0, -1, 0.2, 800);
+	check(r.window == 96 && r.armEpoch == 400, "plateau defaults: 12% window, half-run arm", static_cast<double>(r.window), 96);
+	check(resolvePlateauRule(0.025, 0, -1, 0.2, 100).window == 20, "plateau window floor is 20 epochs", 20, 20);
+	check(resolvePlateauRule(0.025, 0, -1, 0.2, 0).window == 0, "open-ended run has no default window", 0, 0);
+	check(!checkPlateau(r, curve(300), 0.1).fire, "not armed before the arm epoch", 0, 0);
+	check(!checkPlateau(r, curve(500), 0.5).fire, "not armed while the learning rate is high", 0, 0);
+	const PlateauVerdict flat = checkPlateau(r, curve(600), 0.1);
+	check(flat.armed && flat.fire && flat.gain < 0.025, "fires on a flat tail", flat.gain, 0.025);
+	std::vector<double> steady;
+	for (long i = 0; i < 600; i++) steady.push_back(0.05 * std::pow(0.999, i)); // 0.1% per epoch: ~9% per 96 epochs
+	check(!checkPlateau(r, steady, 0.1).fire, "does not fire while still improving", 0, 0);
+	check(!checkPlateau(resolvePlateauRule(0, 0, -1, 0.2, 800), curve(600), 0.1).fire, "gain 0 = off", 0, 0);
+	check(!checkPlateau(r, curve(50), 0.1).fire, "needs more history than the window", 0, 0);
+}
+
 static void testSchedule() {
 	const Json& r = reference();
 	int n = 0;
@@ -909,7 +931,7 @@ int main(int argc, char** argv) {
 	const std::map<std::string, void (*)()> groups = {
 	    {"model", testModel}, {"loss", testLoss},           {"init", testInit},     {"rng", testRng},
 	    {"features", testFeatures}, {"reports", testReports}, {"feature_runs", testFeatureRuns},
-	    {"optim", testOptim}, {"schedule", testSchedule},   {"sampling", testSampling},
+	    {"optim", testOptim}, {"schedule", testSchedule}, {"plateau", testPlateau},   {"sampling", testSampling},
 	    {"export", testExport}, {"runs", testRuns},         {"resume", testResume}, {"resume-exp", testResumeExponential}, {"options", testOptions},
 	    {"align", testAlign}, {"guard", testGuardBudget}, {"bestgate", testBestGate}};
 	try {
