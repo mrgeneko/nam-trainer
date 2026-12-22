@@ -1,4 +1,4 @@
-# parametric-nam-cpu-trainer
+# nam-trainer
 
 A standalone C++ command-line trainer for the parametric NAM model (A2 + FiLM knob conditioning) that
 parametric-nam's `param_train.py` trains with PyTorch. It runs on the CPU and needs neither Python nor PyTorch.
