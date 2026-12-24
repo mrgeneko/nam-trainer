@@ -265,6 +265,16 @@ public:
 		plan();
 	}
 
+	// A scan's tier is built and dropped once per tier of the model: give its device memory back, or the next tier's batch is sized
+	// against a heap this one still holds. (Training tiers live as long as the process and are not released.)
+	~GpuTier() override {
+		if (!inference_) return;
+		auto& c = shared().ctx;
+		for (vku::Buf* b : {&pa_.buf, &aa_.buf, &wsA_.buf, &wsM_.buf, &wsB_.buf, &fp_.buf, &paStage_, &ioAudio_, &ioCtl_, &ioDy_, &ioOut_,
+		                    &lossFg_, &lossOut_, &ioLossOut_, &scanIn_})
+			if (b->b != VK_NULL_HANDLE) vku::destroy(c, *b);
+	}
+
 	size_t length() const override { return T_; }
 
 	void forward(const float* w, const float* audio, const float* knobs, float* y) override {
@@ -494,6 +504,7 @@ public:
 			b.copyAsync(st.b, scanIn_.b, {{0, 0, bytes}});
 			b.sync();
 			b.run();
+			vku::destroy(c, st);
 		}
 		const VkBufferUsageFlags sUse = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
 		vku::Buf st = vku::makeBufReadback(c, static_cast<size_t>(cap_) * 2 * sizeof(float), sUse);
@@ -577,6 +588,12 @@ public:
 				}
 			}
 		}
+		vkUnmapMemory(c.dev, st.m);
+		vkUnmapMemory(c.dev, seg.m);
+		vkUnmapMemory(c.dev, meta.m);
+		vku::destroy(c, st);
+		vku::destroy(c, meta);
+		vku::destroy(c, seg);
 	}
 	size_t scanArenaBytes() const { return aaBytesOne_; }
 

@@ -212,7 +212,6 @@ inline uint32_t findMemFlags(const Ctx& c, uint32_t bits, VkMemoryPropertyFlags 
 	return UINT32_MAX;
 }
 
-// buffer with the given usage; device-local when `deviceLocal`, else host-visible and coherent
 // Bytes of device-local memory this program may still allocate: the largest device-local heap (less what other programs hold,
 // with VK_EXT_memory_budget) minus what makeBufUsage has allocated so far. The same figure makeBufUsage checks.
 inline VkDeviceSize freeDeviceBytes(const Ctx& c) {
@@ -233,6 +232,7 @@ inline VkDeviceSize freeDeviceBytes(const Ctx& c) {
 	return heap > c.devUsed ? heap - c.devUsed : 0;
 }
 
+// buffer with the given usage; device-local when `deviceLocal`, else host-visible and coherent
 inline Buf makeBufUsage(const Ctx& c, size_t bytes, VkBufferUsageFlags usage, bool deviceLocal) {
 	Buf out;
 	if (bytes > c.maxBuf) {

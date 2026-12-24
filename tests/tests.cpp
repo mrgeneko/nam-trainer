@@ -1037,7 +1037,11 @@ static void testScan() {
 			writeWavFloat(wav, clip, rate);
 		}
 	} catch (const std::exception& ex) {
-		std::printf("note: GPU scan check skipped (%s)\n", ex.what());
+		// only a missing device skips the check; any other failure (a shader that does not load, a Vulkan error) is a failure
+		if (std::string(ex.what()).find("no Vulkan") != std::string::npos)
+			std::printf("note: GPU scan check skipped (%s)\n", ex.what());
+		else
+			check(false, "the Vulkan scan runs", 0, 0), std::printf("  %s\n", ex.what());
 	}
 #endif
 

@@ -112,8 +112,6 @@ normalization (gain = 10^((-18 - loudness)/20)) a no-op. Static (zero-knob) expo
 - Other widths and `--spectral-norm` runs write ordinary schema_version 1 files.
 - The divergence guard's snapshot and counters are not stored in checkpoints (nor are they in param_train).
 
-### Stability and diagnostics options
-
 ## Scanning a model (`--scan`)
 
 `pnam-train --scan MODEL.param.nam --clip CLIP.wav --corners CORNERS.csv --out PEAKS.npy [--chunk-s 5] [--device vulkan] [--no-dc-block]`
@@ -121,9 +119,11 @@ renders every knob corner (one csv row each) through the clip and writes the raw
 20 Hz DC blocker, as float32 `[tiers, corners, windows]`; a non-finite output is +inf. No dataset or training is involved. See `src/scan.h`.
 
 `--stat rms` writes each window's rms instead of its peak. `--device vulkan` runs an inference-only forward (layers share their activation
-buffers), applies the DC blocker on the device and reads back only a max and a sum of squares per 4000 samples. `--batch N` sets the examples per
+buffers), applies the DC blocker on the device and reads back only a max and a sum of squares per granule (up to 4096 samples, the largest divisor of the window). `--batch N` sets the examples per
 submission (default: as many as 60% of the free device memory and a 2 GiB buffer allow, at most 512); `--corner-group N` sets the CPU
-path's corners per group (about 1 GiB by default). Results match the CPU scan to about 1e-5 V.
+path's corners per group (about 1 GiB by default). Results matched the CPU scan to about 1e-5 V in measurements (the tests allow 1e-4).
+
+### Stability and diagnostics options
 
 All of these are off unless a value is given; `pnam-train --help` has the exact spellings and defaults. Validation sees the
 whole signal's average, so a few combinations can run away (ESR in the millions) while validation reads normal; these

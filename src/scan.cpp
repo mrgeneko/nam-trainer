@@ -143,7 +143,7 @@ static void gpuScan(const Options& opt, const NamModel& m, const std::vector<flo
 				bool bad = false;
 				for (long q = w * per; q < (w + 1) * per; q++) {
 					const float sm = segMax[static_cast<size_t>(c) * nSeg + q], sq = segSumsq[static_cast<size_t>(c) * nSeg + q];
-					if (!std::isfinite(sm) || !std::isfinite(sq)) bad = true;
+					if (!std::isfinite(sm) || (rms && !std::isfinite(sq))) bad = true; // (a finite peak above 1e19 overflows the float sum of squares; only an rms needs it)
 					mx = std::max<double>(mx, sm);
 					ss += sq;
 				}
@@ -162,6 +162,7 @@ int scan(const Options& opt) {
 	const long P = static_cast<long>(m.paramNames.size());
 	const auto corners = readCorners(opt.scanCorners, P);
 	const long chunk = static_cast<long>(std::llround(opt.scanChunkS * rate));
+	if (chunk < 1) throw std::runtime_error("--chunk-s is shorter than one sample");
 	const long windows = static_cast<long>(clip.size()) / chunk;
 	if (windows < 1) throw std::runtime_error("the clip is shorter than one --chunk-s window");
 	const bool gpu = opt.device == "vulkan";

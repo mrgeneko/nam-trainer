@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// pnam-train --scan: forward only, no dataset, no optimizer. The gates' inference engine (docs/gpu-gate-inference-plan.md).
+// pnam-train --scan: forward only, no dataset, no optimizer. The gates' inference engine (the pipeline repo's docs/gpu-gate-inference-plan.md).
 //
 //   pnam-train --scan MODEL.param.nam --clip CLIP.wav --corners CORNERS.csv --out PEAKS.npy [--chunk-s 5] [--device vulkan]
 //
@@ -14,7 +14,7 @@
 // max |y| over samples [w*chunk, (w+1)*chunk), chunk = round(chunk-s * rate), and there are floor(samples / chunk) windows, as
 // core_infer.window_peaks. --device vulkan renders on an inference-only arena (the layers share their activation buffers, so a
 // batch holds about 10x more examples), uploads the clip once, and reduces on the device: the DC blocker and the per-granule
-// max |y| and sum y^2 (src/gpu_shaders/scan_stats.comp), so only 2 floats per 4000 samples come back (--batch N: examples per
+// max |y| and sum y^2 (src/gpu_shaders/scan_stats.comp), so only 2 floats per granule (at most 4096 samples) come back (--batch N: examples per
 // submission, default as many as fit). --stat rms writes each window's RMS instead of its peak (level_gate.py). A non-finite output sample makes its window, and every later window of that corner, +inf.
 #pragma once
 #include <string>
