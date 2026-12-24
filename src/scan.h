@@ -12,7 +12,10 @@
 //
 // PEAKS.npy: float32, shape [tiers, corners, windows], tiers in the container's order (ascending width). Window w of a corner is
 // max |y| over samples [w*chunk, (w+1)*chunk), chunk = round(chunk-s * rate), and there are floor(samples / chunk) windows, as
-// core_infer.window_peaks. A non-finite output sample makes its window, and every later window of that corner, +inf.
+// core_infer.window_peaks. --device vulkan renders on an inference-only arena (the layers share their activation buffers, so a
+// batch holds about 10x more examples), uploads the clip once, and reduces on the device: the DC blocker and the per-granule
+// max |y| and sum y^2 (src/gpu_shaders/scan_stats.comp), so only 2 floats per 4000 samples come back (--batch N: examples per
+// submission, default as many as fit). --stat rms writes each window's RMS instead of its peak (level_gate.py). A non-finite output sample makes its window, and every later window of that corner, +inf.
 #pragma once
 #include <string>
 #include <vector>
@@ -26,7 +29,9 @@ namespace pnam {
 void dcBlock(std::vector<double>& y, int rate);
 
 // peaks[corner][window] of one tier's renders (renders[corner] = the model's output over the whole clip)
-std::vector<std::vector<float>> windowPeaks(const std::vector<std::vector<float>>& renders, long chunk, int rate, bool dcBlocked);
+// stat "peak": max |y| of the window; "rms": its root mean square (linear, not dB). Non-finite output is +inf either way.
+std::vector<std::vector<float>> windowPeaks(const std::vector<std::vector<float>>& renders, long chunk, int rate, bool dcBlocked,
+                                            const std::string& stat = "peak");
 
 // the corners csv; throws on a row of the wrong width
 std::vector<std::vector<float>> readCorners(const std::string& path, long params);

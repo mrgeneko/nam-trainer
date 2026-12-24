@@ -171,6 +171,9 @@ Options parseOptions(const std::vector<std::string>& args) {
 	str("--corners", o.scanCorners);
 	str("--out", o.scanOut);
 	dbl("--chunk-s", o.scanChunkS);
+	str("--stat", o.scanStat);
+	lng("--corner-group", o.scanGroup); // CPU: corners rendered at a time; Vulkan: examples per submission (also --batch)
+	lng("--batch", o.scanGroup);
 	str("--loudness-ref", o.loudnessRef);
 	valued["--freeze-tiers"] = [&o](const std::string& v) { o.freezeTiers = split(v); };
 	valued["--knob-boost"] = [&o](const std::string& v) {
@@ -253,6 +256,7 @@ Options parseOptions(const std::vector<std::string>& args) {
 		require(!o.scanCorners.empty(), "--scan needs --corners CORNERS.csv");
 		require(!o.scanOut.empty(), "--scan needs --out PEAKS.npy");
 		require(o.scanChunkS > 0, "--chunk-s must be positive");
+		require(o.scanStat == "peak" || o.scanStat == "rms", "--stat is peak or rms");
 		require(o.device == "cpu" || o.device == "vulkan", "--device is cpu or vulkan");
 		require(o.dataset.empty(), "--scan takes no --dataset");
 		return o;
@@ -389,7 +393,7 @@ std::string usageText() {
 	       "  --gpu-precision fp32|fp16 (fp32; with --device vulkan only: fp16 keeps the training steps' activations and\n"
 	       "    gradients in half precision, about 25% faster; even widths only, validation stays fp32)\n"
 	       "Static (single-setting) model:\n"
-	       "  --scan MODEL.param.nam --clip CLIP.wav --corners CORNERS.csv --out PEAKS.npy [--chunk-s 5] [--device cpu|vulkan] [--no-dc-block]\n"
+	       "  --scan MODEL.param.nam --clip CLIP.wav --corners CORNERS.csv --out PEAKS.npy [--chunk-s 5] [--stat peak|rms] [--corner-group N] [--batch N] [--device cpu|vulkan] [--no-dc-block]\n"
 	       "      forward only: raw output peaks of every (corner, window) of the clip, one continuous render per corner through a 20 Hz DC blocker\n"
 	       "      (the product's); see scan.h for the files\n"
 	       "  --static   --dataset DIR holds input.wav (or sweep.wav) and target.wav, optional config.json (name, gear_*);\n"

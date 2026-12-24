@@ -1,0 +1,65 @@
+#version 450
+// The gate scan's per-example reduction (pnam-train --scan on the GPU): one invocation per example (a block of L output
+// samples that follow `off` samples of the model's output in the example's own row of the activation arena).
+//   mode 0: the product's 20 Hz DC blocker over the block from a zero state, y[m] = (x[m] - x[m-1]) + a*y[m-1] with x[-1] = 0;
+//           writes the block's last blocker output and its last input sample to st[e] = (y_end, x_last). The host chains
+//           them across the blocks of one render exactly (the blocker is linear), so this pass has no cross-block dependency.
+//   mode 1: the blocker again from the true state (carry[e] = x[-1], y[-1], the previous block's), and per granule of G samples
+//           the largest |y| and the sum of y^2 (+inf for both when any sample is not finite; a non-finite state
+//           stays non-finite, as in the host's double-precision blocker).
+//   dc = 0: no blocker (y = x).
+// Only 2 floats per granule leave the device.
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer Y { float y[]; };       // the activation arena as floats
+layout(std430, binding = 1) buffer St { float st[]; };              // [e][2]
+layout(std430, binding = 2) readonly buffer Meta { float meta[]; }; // [e][4]: off, x[-1], y[-1], unused
+layout(std430, binding = 3) writeonly buffer Seg { float seg[]; };  // [e][S][2]: max |y|, sum y^2
+layout(push_constant) uniform P {
+    uint n;     // examples
+    uint as;    // per-example stride of the arena, floats
+    uint yo;    // floats: where the model output starts in an example's row
+    uint L;     // samples per block
+    uint G;     // samples per granule
+    uint mode;
+    uint dc;
+    float a;
+} p;
+
+bool finiteF(float v) { return (floatBitsToUint(v) & 0x7f800000u) != 0x7f800000u; }
+
+void main() {
+    const uint e = gl_GlobalInvocationID.x;
+    if (e >= p.n) return;
+    const uint base = e * p.as + p.yo + uint(meta[e * 4u]);
+    float xp = 0.0, yb = 0.0;
+    if (p.mode == 0u) {
+        for (uint m = 0u; m < p.L; m++) {
+            const float x = y[base + m];
+            yb = (x - xp) + p.a * yb;
+            xp = x;
+        }
+        st[e * 2u] = yb;
+        st[e * 2u + 1u] = xp;
+        return;
+    }
+    xp = meta[e * 4u + 1u];
+    yb = meta[e * 4u + 2u];
+    const uint S = p.L / p.G;
+    for (uint g = 0u; g < S; g++) {
+        float mx = 0.0, ss = 0.0;
+        bool bad = false;
+        for (uint m = g * p.G; m < (g + 1u) * p.G; m++) {
+            const float x = y[base + m];
+            float v = x;
+            if (p.dc != 0u) {
+                v = (x - xp) + p.a * yb;
+                yb = v;
+                xp = x;
+            }
+            if (!finiteF(v)) bad = true;
+            else { mx = max(mx, abs(v)); ss += v * v; }
+        }
+        seg[(e * S + g) * 2u] = bad ? uintBitsToFloat(0x7f800000u) : mx;
+        seg[(e * S + g) * 2u + 1u] = bad ? uintBitsToFloat(0x7f800000u) : ss;
+    }
+}

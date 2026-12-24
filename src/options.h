@@ -75,6 +75,8 @@ struct Options {
 	double headScale = 0, lrGamma = 0; // --head-scale X: constant output scale; --lr-gamma G: exponential decay per epoch
 	// --scan MODEL.param.nam: forward only, no dataset. Raw output peaks of every (corner, window) of --clip, see scan.h
 	std::string scanModel, scanClip, scanCorners, scanOut;
+	long scanGroup = 0; // corners rendered at a time (0 = as many as fit in about 1 GiB of renders)
+	std::string scanStat = "peak"; // peak or rms of each window
 	double scanChunkS = 5;
 	bool scanDcBlock = true;
 	bool help = false;

@@ -64,4 +64,14 @@ void forwardTogether(const std::vector<ForwardJob>& jobs, long B, const float* a
 std::vector<double> forwardTogetherGpuLoss(const std::vector<ForwardJob>& jobs, long B, const float* audio, const float* knobs,
                                            long P, long lead, long T, const float* target, const LossSpec& spec);
 
+// The gate scan (pnam-train --scan --device vulkan): renders `n` samples of `clip` through the model once per knob vector
+// (zero state at the clip's start, exact for the blocks after it, as Engine::render) in blocks of `block` samples, many
+// examples per submission on an inference-only arena, and reduces on the device: per granule of `granule` samples
+// (block % granule == 0) the largest |y| and the sum of y^2 of the output after the product's 20 Hz DC blocker (a = its
+// coefficient; dcBlock false: the raw output), +inf for both where a sample is not finite. segMax/segSumsq[corner * S + g],
+// g over granules from the clip's start, S = ceil(n / block) * block / granule. batch: examples per submission (0: as the
+// device holds).
+void scan(const Layout& lo, const float* w, const float* clip, long n, const std::vector<std::vector<float>>& knobs, long block,
+          long granule, bool dcBlock, double a, long batch, std::vector<float>& segMax, std::vector<float>& segSumsq);
+
 } // namespace pnam::gpu

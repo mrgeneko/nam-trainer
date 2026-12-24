@@ -65,7 +65,7 @@ struct WidthPipes {
 struct Shared {
 	vku::Ctx ctx;
 	std::mutex mu;
-	vku::Pipe ctlScatter, chunkReduce;
+	vku::Pipe ctlScatter, chunkReduce, scanStats;
 	vku::Pipe lossStft, lossGrad, lossScale, lossEnergy, lossDen; // the loss on the GPU (stepTogetherGpuLoss)
 	std::mutex widthMu;
 	std::map<uint32_t, WidthPipes> byWidth; // key: C * 2 + half // node-based: references stay valid as widths are added
@@ -89,6 +89,7 @@ Shared& shared() {
 		auto& c = sh->ctx;
 		sh->ctlScatter = vku::makePipe(c, shaderPath("ctl_scatter.spv").c_str(), 2, PUSH_BYTES);
 		sh->chunkReduce = vku::makePipe(c, shaderPath("chunk_reduce.spv").c_str(), 2, PUSH_BYTES);
+		sh->scanStats = vku::makePipe(c, shaderPath("scan_stats.spv").c_str(), 4, PUSH_BYTES);
 		sh->lossStft = vku::makePipe(c, shaderPath("loss_stft.spv").c_str(), 3, PUSH_BYTES);
 		sh->lossGrad = vku::makePipe(c, shaderPath("loss_grad.spv").c_str(), 3, PUSH_BYTES);
 		sh->lossScale = vku::makePipe(c, shaderPath("loss_scale.spv").c_str(), 2, PUSH_BYTES);
@@ -254,9 +255,10 @@ float siluF(float x) { return x * sigmoidF(x); }
 
 class GpuTier final : public Tier {
 public:
-	GpuTier(const Layout& lo, size_t len, size_t cap)
+	// inference: a forward-only arena (the layers share their activation buffers: see build()), for scan()
+	GpuTier(const Layout& lo, size_t len, size_t cap, bool inference = false)
 	    : lo_(lo), T_(static_cast<uint32_t>(len)), cap_(static_cast<uint32_t>(cap)), c_(lo.C), P_(lo.P), H_(lo.H),
-	      D_(lo.D), padMax_(padMaxOf()) {
+	      D_(lo.D), padMax_(padMaxOf()), inference_(inference) {
 		if (c_ < 1) throw std::runtime_error("gpu tier: no channels");
 		if (cap_ < 1) throw std::runtime_error("gpu tier: capacity must be at least 1");
 		setMode(false);
@@ -460,6 +462,124 @@ public:
 		finishGradient(n_, grad);
 	}
 
+	// ---- the gate scan (inference tiers): see scan() below ----
+	// Every example of a scan is one block of the clip (T_ = history + block samples of input, the block's outputs after the
+	// history), rendered with the corner's knobs. The input blocks are uploaded once (scanIn_) and copied on the device.
+	// Per example the device reduces the output to (max |y|, sum y^2) per granule of G samples, after the product's DC
+	// blocker, so only 2 floats per granule come back.
+	void scanAll(const float* w, const float* clip, long n, const std::vector<std::vector<float>>& knobs, long L, long G,
+	             bool dc, double a, std::vector<float>& segMax, std::vector<float>& segSumsq) {
+		if (!inference_) throw std::logic_error("gpu tier: scan needs an inference tier");
+		const long hist = T_ - L, blocks = (n + L - 1) / L, S = L / G, nSeg = blocks * S;
+		const long corners = static_cast<long>(knobs.size());
+		auto& c = shared().ctx;
+		// the input blocks, once
+		{
+			std::vector<float> in(static_cast<size_t>(blocks) * T_, 0.f);
+			for (long b = 0; b < blocks; b++) {
+				const long from = b * L - hist, off = from < 0 ? 0 : from;
+				for (long t = 0; t < static_cast<long>(T_); t++) {
+					const long sm = off + t;
+					in[static_cast<size_t>(b) * T_ + t] = sm < n ? clip[sm] : 0.f;
+				}
+			}
+			const size_t bytes = in.size() * sizeof(float);
+			scanIn_ = vku::makeBufUsage(c, bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);
+			vku::Buf st = vku::makeBufUsage(c, bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, false);
+			void* m = nullptr;
+			VK(vkMapMemory(c.dev, st.m, 0, VK_WHOLE_SIZE, 0, &m));
+			std::memcpy(m, in.data(), bytes);
+			vkUnmapMemory(c.dev, st.m);
+			Batch b;
+			b.copyAsync(st.b, scanIn_.b, {{0, 0, bytes}});
+			b.sync();
+			b.run();
+		}
+		const VkBufferUsageFlags sUse = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+		vku::Buf st = vku::makeBufReadback(c, static_cast<size_t>(cap_) * 2 * sizeof(float), sUse);
+		vku::Buf meta = vku::makeBufUsage(c, static_cast<size_t>(cap_) * 4 * sizeof(float), sUse | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, false); // host writes
+		vku::Buf seg = vku::makeBufReadback(c, static_cast<size_t>(cap_) * S * 2 * sizeof(float), sUse);
+		void* mp = nullptr;
+		VK(vkMapMemory(c.dev, st.m, 0, VK_WHOLE_SIZE, 0, &mp));
+		float* stM = static_cast<float*>(mp);
+		VK(vkMapMemory(c.dev, meta.m, 0, VK_WHOLE_SIZE, 0, &mp));
+		float* metaM = static_cast<float*>(mp);
+		VK(vkMapMemory(c.dev, seg.m, 0, VK_WHOLE_SIZE, 0, &mp));
+		float* segM = static_cast<float*>(mp);
+
+		setMode(false);
+		load(w);
+		std::memcpy(paStageMap_, paHost_.data(), paBytes_);
+		segMax.assign(static_cast<size_t>(corners) * nSeg, 0.f);
+		segSumsq.assign(segMax.size(), 0.f);
+		const long total = corners * blocks;
+		const double aPow = std::pow(a, static_cast<double>(L - 1));
+		double xRun = 0, yRun = 0; // the blocker's true state before the next slot's block (reset at each corner's first block)
+		long ctlCorner = -1;
+		for (long e0 = 0; e0 < total; e0 += cap_) {
+			const long m = std::min<long>(cap_, total - e0);
+			n_ = static_cast<uint32_t>(m);
+			scanBlockOf_.resize(m);
+			for (long k = 0; k < m; k++) {
+				const long corner = (e0 + k) / blocks, blk = (e0 + k) % blocks;
+				if (corner != ctlCorner) {
+					control(w, knobs[corner].data(), ctl_[0]);
+					ctlCorner = corner;
+				}
+				scanBlockOf_[k] = static_cast<uint32_t>(blk);
+				float* dst0 = reinterpret_cast<float*>(ioCtlMap_) + static_cast<size_t>(k) * NL * 2 * c_;
+				for (int l = 0; l < NL; l++) {
+					float* dst = dst0 + static_cast<size_t>(l) * 2 * c_;
+					std::memcpy(dst, ctl_[0].gm[l].data(), c_ * sizeof(float));
+					std::memcpy(dst + c_, ctl_[0].bt[l].data(), c_ * sizeof(float));
+				}
+				metaM[k * 4] = blk == 0 ? 0.f : static_cast<float>(hist); // block 0 starts at the clip's sample 0
+				metaM[k * 4 + 1] = metaM[k * 4 + 2] = 0.f;
+			}
+			Groups g = forwardGroups();
+			auto stats = [=, this, &st, &meta, &seg](uint32_t mode) {
+				return [=, this, &st, &meta, &seg](Batch& b) {
+					b.dispatchAsync(shared().scanStats, {{aa_.buf.b, 0}, {st.b, 0}, {meta.b, 0}, {seg.b, 0}},
+					                {n_, as_, static_cast<uint32_t>(yOut_d_.off / 4), static_cast<uint32_t>(L), static_cast<uint32_t>(G), mode,
+					                 dc ? 1u : 0u, FB(static_cast<float>(a))},
+					                (n_ + 63) / 64, 1);
+				};
+			};
+			g.push_back(stats(dc ? 0u : 1u));
+			{
+				Batch b;
+				recordGroups(b, {&g});
+				b.run();
+			}
+			if (dc) {
+				vku::invalidate(c, st, 0);
+				for (long k = 0; k < m; k++) {
+					const long blk = (e0 + k) % blocks;
+					if (blk == 0) xRun = yRun = 0;
+					metaM[k * 4 + 1] = static_cast<float>(xRun);
+					metaM[k * 4 + 2] = static_cast<float>(yRun);
+					const double yEnd = stM[k * 2] + aPow * (-xRun + a * yRun);
+					yRun = yEnd;
+					xRun = stM[k * 2 + 1];
+				}
+				Groups g2;
+				g2.push_back(stats(1u));
+				Batch b;
+				recordGroups(b, {&g2});
+				b.run();
+			}
+			vku::invalidate(c, seg, 0);
+			for (long k = 0; k < m; k++) {
+				const long corner = (e0 + k) / blocks, blk = (e0 + k) % blocks;
+				for (long q = 0; q < S; q++) {
+					segMax[static_cast<size_t>(corner) * nSeg + blk * S + q] = segM[(k * S + q) * 2];
+					segSumsq[static_cast<size_t>(corner) * nSeg + blk * S + q] = segM[(k * S + q) * 2 + 1];
+				}
+			}
+		}
+	}
+	size_t scanArenaBytes() const { return aaBytesOne_; }
+
 private:
 	struct LayerRefs {
 		Ref wf, wt, gwf, l1f, l1t, gl1, bias, mix, l1b, gl1b; // parameter arena (shared by examples)
@@ -476,6 +596,7 @@ private:
 	uint32_t T_, cap_;
 	int c_, P_, H_, D_;
 	int padMax_;
+	bool inference_ = false;
 	uint32_t as_ = 0; // per-example stride of the activation arena, floats
 	uint32_t n_ = 0;  // examples in the current batch (begin)
 	const WidthPipes* wp_ = nullptr; // the kernels specialized for c_ and the current storage
@@ -509,11 +630,23 @@ private:
 	// host copies
 	std::vector<float> hostW_, yOut_, dy_, outH_;
 	std::vector<Ctl> ctl_;
+	vku::Buf scanIn_;                 // inference tiers: the clip's input blocks, T floats each
+	std::vector<uint32_t> scanBlockOf_; // the block each example of the batch renders
 	float hbias_ = 0, headScale_ = 1;
 
 	// Plans both arenas. The same sequence of take() calls is made twice: once to measure, once after allocation.
 	template <class F> void build(F&& alloc) {
 		const size_t c = c_, T = T_;
+		// Inference: no backward pass reads the layers' activations, so the layers share them. x_i alternates between two
+		// buffers (layer i reads one and writes the other), hpre and a are rewritten by every layer, and the skip sum is
+		// added after each layer (forwardGroupsInference). That is 5 arrays of T x C where training keeps 3 per layer.
+		Ref xs[2], hp, ap;
+		if (inference_) {
+			xs[0] = alloc(aa_, (padMax_ + T) * c);
+			xs[1] = alloc(aa_, (padMax_ + T) * c);
+			hp = alloc(aa_, T * c);
+			ap = alloc(aa_, c <= 8 ? 1 : T * c);
+		}
 		for (int i = 0; i < NL; i++) {
 			LayerRefs& L = L_[i];
 			const size_t K = KERNEL[i];
@@ -529,6 +662,12 @@ private:
 			L.gl1b = alloc(pa_, c);
 			L.gm = alloc(aa_, c);
 			L.bt = alloc(aa_, c);
+			if (inference_) {
+				L.x = xs[i & 1];
+				L.hpre = hp;
+				L.a = ap;
+				continue;
+			}
 			L.x = alloc(aa_, (padMax_ + T) * c);
 			L.hpre = alloc(aa_, T * c);
 			L.a = alloc(aa_, c <= 8 ? 1 : T * c); // (up to width 8 a is not stored: skip_sum.comp recomputes it from hpre)
@@ -541,9 +680,10 @@ private:
 		grech_ = alloc(pa_, c);
 		inp_ = alloc(aa_, T);
 		sk_ = alloc(aa_, (HK - 1 + T) * c);
-		dskip_ = alloc(aa_, (HK - 1 + T) * c);
+		if (!inference_) dskip_ = alloc(aa_, (HK - 1 + T) * c);
 		yRaw_ = alloc(aa_, T);
 		yOut_d_ = alloc(aa_, T);
+		if (inference_) return; // (no backward pass, no loss)
 		dyd_ = alloc(aa_, T);
 		dh_ = alloc(aa_, (T + padMax_) * c);
 		dxs_ = alloc(aa_, T * c);
@@ -597,20 +737,22 @@ private:
 		aa_.buf = vku::makeBufUsage(c, aaBytesOne_ * cap_, devUse, true);
 		int maxK = 0;
 		for (int i = 0; i < NL; i++) maxK = std::max(maxK, KERNEL[i]);
-		const size_t chunksMax = cap_ * ((T_ + WG_CHUNK - 1) / WG_CHUNK), wChunksMax = cap_ * ((T_ + WT_CHUNK - 1) / WT_CHUNK);
+		const size_t chunksMax = inference_ ? 1 : cap_ * ((T_ + WG_CHUNK - 1) / WG_CHUNK),
+		             wChunksMax = inference_ ? 1 : cap_ * ((T_ + WT_CHUNK - 1) / WT_CHUNK);
 		// wsA_ also holds the head's chunk sums (HK*C + 2 per chunk) before the last layer's backward
 		wsA_.buf = vku::makeBufUsage(c, wChunksMax * std::max<size_t>(maxK * c_ * c_, HK * c_ + 2) * sizeof(float), devUse, true);
 		wsM_.buf = vku::makeBufUsage(c, wChunksMax * c_ * c_ * sizeof(float), devUse, true);
 		wsB_.buf = vku::makeBufUsage(c, chunksMax * 5 * c_ * sizeof(float), devUse, true);
-		fp_.buf = vku::makeBufUsage(c, static_cast<size_t>(cap_) * NL * 4 * c_ * sizeof(float), devUse, true);
+		fp_.buf = vku::makeBufUsage(c, static_cast<size_t>(inference_ ? 1 : cap_) * NL * 4 * c_ * sizeof(float), devUse, true);
 		paHost_.assign(paBytes_ / sizeof(float), 0.f);
 		paStage_ = vku::makeBufUsage(c, paBytes_, hostUse, false);
 		const size_t T = T_, C = c_;
-		ioAudio_ = vku::makeBufUsage(c, cap_ * T * sizeof(float), hostUse, false);
-		ioDy_ = vku::makeBufUsage(c, cap_ * T * sizeof(float), hostUse, false);
+		const size_t ioEx = inference_ ? 1 : cap_; // (inference: the input comes from the scan's device buffer, no dy)
+		ioAudio_ = vku::makeBufUsage(c, ioEx * T * sizeof(float), hostUse, false);
+		ioDy_ = vku::makeBufUsage(c, ioEx * T * sizeof(float), hostUse, false);
 		ioCtl_ = vku::makeBufUsage(c, cap_ * NL * 2 * C * sizeof(float), hostUse | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, false);
-		ioOut_ = vku::makeBufReadback(c, outFloats() * sizeof(float), hostUse);
-		{
+		ioOut_ = vku::makeBufReadback(c, (inference_ ? 1 : outFloats()) * sizeof(float), hostUse);
+		if (!inference_) {
 			const LossLayout ll = lossLayout(T_);
 			lossFg_ = vku::makeBufUsage(c, ll.fgFloats * sizeof(float), devUse, true);
 			lossOut_ = vku::makeBufUsage(c, ll.words * sizeof(float), devUse, true);
@@ -625,8 +767,8 @@ private:
 		VK(vkMapMemory(c.dev, ioDy_.m, 0, VK_WHOLE_SIZE, 0, &m)); ioDyMap_ = static_cast<char*>(m);
 		VK(vkMapMemory(c.dev, ioCtl_.m, 0, VK_WHOLE_SIZE, 0, &m)); ioCtlMap_ = static_cast<char*>(m);
 		VK(vkMapMemory(c.dev, ioOut_.m, 0, VK_WHOLE_SIZE, 0, &m)); ioOutMap_ = static_cast<char*>(m);
-		yOut_.assign(cap_ * T, 0.f);
-		dy_.assign(cap_ * T, 0.f);
+		yOut_.assign(inference_ ? 0 : cap_ * T, 0.f);
+		dy_.assign(inference_ ? 0 : cap_ * T, 0.f);
 		ctl_.resize(cap_);
 		// Zero the activation arena once. The regions read before any kernel writes them stay zero from here on, as
 		// nothing writes them: every layer's front pad (history) of x, the skip accumulator's front pad (the head's
@@ -867,6 +1009,12 @@ private:
 			// (the front pads read before they are written stay zero from plan(); every other activation is fully
 			// written by its kernel)
 			std::vector<VkBufferCopy> rc;
+			if (inference_) { // the scan's blocks are on the device already (scanIn_): one copy per example, no upload
+				for (uint32_t e = 0; e < n; e++)
+					rc.push_back({static_cast<size_t>(scanBlockOf_[e]) * T * sizeof(float), aaOff(inp_, e), T * sizeof(float)});
+				b.copyAsync(scanIn_.b, aa_.buf.b, rc);
+				return;
+			}
 			for (uint32_t e = 0; e < n; e++) rc.push_back({e * T * sizeof(float), aaOff(inp_, e), T * sizeof(float)});
 			b.copyAsync(ioAudio_.b, aa_.buf.b, rc);
 		});
@@ -910,14 +1058,17 @@ private:
 				                 bind(pa_, L.l1f), bind(pa_, L.l1b), xn.bind},
 				                {T, dil, K, c, as, mixin ? 1u : 0u, xv.shift, xn.shift}, convGroups(), n);
 				// the skip sum of the previous SKIP_EVERY layers (done; this layer does not touch sk or their a)
-				if (i > 0 && i % SKIP_EVERY == 0) skipSum(b, i - SKIP_EVERY, i);
+				if (!inference_ && i > 0 && i % SKIP_EVERY == 0) skipSum(b, i - SKIP_EVERY, i);
 			});
+			// inference: every layer overwrites hpre and a, so its skip sum is added before the next layer starts
+			if (inference_) g.push_back([=, this](Batch& b) { skipSum(b, i, i + 1); });
 		}
-		g.push_back([=, this](Batch& b) { skipSum(b, (NL - 1) / SKIP_EVERY * SKIP_EVERY, NL); });
+		if (!inference_) g.push_back([=, this](Batch& b) { skipSum(b, (NL - 1) / SKIP_EVERY * SKIP_EVERY, NL); });
 		g.push_back([=, this](Batch& b) {
 			b.dispatchAsync(wp_->headFwd, {bind(aa_, sk_), bind(pa_, hw_), bind(aa_, yRaw_), bind(aa_, yOut_d_)},
 			                {T, c, HK, FB(hbias_), FB(headScale_), as}, (T + 63) / 64, n);
 		});
+		if (inference_) return g; // the scan reduces the output on the device (scan_stats.comp)
 		g.push_back([=, this](Batch& b) {
 			std::vector<VkBufferCopy> rc;
 			for (uint32_t e = 0; e < n; e++) rc.push_back({aaOff(yOut_d_, e), e * T * sizeof(float), T * sizeof(float)});
@@ -1107,6 +1258,27 @@ bool available() {
 std::unique_ptr<Tier> makeGpuTier(const Layout& lo, size_t T, size_t capacity) {
 	if (!available()) throw std::runtime_error("no Vulkan compute device (set PNAM_GPU_SHADERS to the shader folder)");
 	return std::make_unique<GpuTier>(lo, T, capacity);
+}
+
+void scan(const Layout& lo, const float* w, const float* clip, long n, const std::vector<std::vector<float>>& knobs, long block,
+          long granule, bool dcBlock, double a, long batch, std::vector<float>& segMax, std::vector<float>& segSumsq) {
+	if (!available()) throw std::runtime_error("no Vulkan compute device (set PNAM_GPU_SHADERS to the shader folder)");
+	if (block % granule != 0) throw std::invalid_argument("gpu scan: the block is not a whole number of granules");
+	const size_t T = static_cast<size_t>(historyLength()) + block;
+	// examples per submission: as many as the arena (one device buffer) holds, at most 512, or the requested number
+	size_t one;
+	{
+		GpuTier probe(lo, T, 1, true);
+		one = probe.scanArenaBytes();
+	}
+	// (the arena is one device buffer: at most the device's buffer limit, 2 GiB, and 60% of the device memory still free)
+	const size_t room = std::min<size_t>({static_cast<size_t>(shared().ctx.maxBuf), size_t{2} << 30,
+	                                      static_cast<size_t>(vku::freeDeviceBytes(shared().ctx) / 10 * 6)});
+	const size_t limit = std::max<size_t>(1, room / one);
+	size_t cap = batch > 0 ? static_cast<size_t>(batch) : std::min<size_t>(512, limit);
+	cap = std::max<size_t>(1, std::min(cap, limit));
+	GpuTier tier(lo, T, cap, true);
+	tier.scanAll(w, clip, n, knobs, block, granule, dcBlock, a, segMax, segSumsq);
 }
 
 long maxExamples(const Layout& lo, size_t T) {

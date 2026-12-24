@@ -1009,11 +1009,56 @@ static void testScan() {
 		double worst = 0;
 		for (size_t i = 0; i < viaGpu.size(); i++) worst = std::max(worst, static_cast<double>(std::fabs(viaGpu[i] - got[i])));
 		check(worst < 1e-4, "--scan --device vulkan equals the CPU scan", worst, 1e-4);
+		// the device reduction: batches smaller than a corner's blocks (the blocker's state crosses submissions), the rms,
+		// no blocker, and a non-finite sample, each against the CPU scan
+		auto cmp = [&](std::vector<std::string> extra, const char* what) {
+			run(extra);
+			const auto cpuRes = readNpyF32(npy, shape);
+			extra.push_back("--device");
+			extra.push_back("vulkan");
+			run(extra);
+			const auto gpuRes = readNpyF32(npy, shape);
+			double worst2 = 0;
+			for (size_t i = 0; i < cpuRes.size(); i++) {
+				if (std::isinf(cpuRes[i]) || std::isinf(gpuRes[i])) { check(cpuRes[i] == gpuRes[i], std::string(what) + ": infinity agrees", gpuRes[i], cpuRes[i]); continue; }
+				worst2 = std::max(worst2, static_cast<double>(std::fabs(cpuRes[i] - gpuRes[i])) / std::max(1.0, static_cast<double>(std::fabs(cpuRes[i]))));
+			}
+			check(worst2 < 1e-4, std::string("Vulkan scan equals the CPU scan: ") + what, worst2, 1e-4);
+		};
+		cmp({"--batch", "5"}, "batches of 5 examples");
+		cmp({"--batch", "1"}, "one example per submission");
+		cmp({"--stat", "rms", "--batch", "7"}, "rms");
+		cmp({"--no-dc-block", "--batch", "4"}, "no DC blocker");
+		{
+			std::vector<float> nanClip = clip;
+			nanClip[static_cast<size_t>(4.5 * rate)] = std::numeric_limits<float>::quiet_NaN();
+			writeWavFloat(wav, nanClip, rate);
+			cmp({"--batch", "6"}, "a NaN in the clip");
+			writeWavFloat(wav, clip, rate);
+		}
 	} catch (const std::exception& ex) {
 		std::printf("note: GPU scan check skipped (%s)\n", ex.what());
 	}
 #endif
 
+	// corners processed in groups give the same file
+	run({"--corner-group", "2"});
+	check(readNpyF32(npy, shape) == got, "--corner-group does not change the peaks", 0, 0);
+	// --stat rms: the window's root mean square of the blocked render
+	run({"--stat", "rms"});
+	const auto rmsGot = readNpyF32(npy, shape);
+	{
+		const auto renders = e.renderMany(1, w[1], clip, corners);
+		const auto want = windowPeaks(renders, 2 * rate, rate, true, "rms");
+		std::vector<double> y(renders[2].begin(), renders[2].begin() + 2 * rate);
+		const double a = 1.0 - 2.0 * 3.14159265358979323846 * 20.0 / rate;
+		double px = 0, py = 0, sum = 0;
+		for (double v : y) { py = v - px + a * py; px = v; sum += py * py; }
+		const double ind = std::sqrt(sum / (2.0 * rate));
+		check(std::fabs(want[2][0] - ind) <= 1e-5 * std::max(1.0, ind), "rms equals an independent computation", want[2][0], ind);
+		check(std::fabs(rmsGot[(1 * 3 + 2) * 6 + 0] - want[2][0]) <= 1e-5 * std::max(1.f, want[2][0]), "--stat rms writes the rms", rmsGot[(1 * 3 + 2) * 6], want[2][0]);
+		check(rmsGot[(1 * 3 + 2) * 6] <= got[(1 * 3 + 2) * 6], "rms is not above the peak", rmsGot[(1 * 3 + 2) * 6], got[(1 * 3 + 2) * 6]);
+	}
 	// a non-finite sample in window 1 (4.5 s): window 0 is finite, windows 1.. are infinite through the blocker
 	std::vector<float> bad = clip;
 	bad[static_cast<size_t>(4.5 * rate)] = std::numeric_limits<float>::quiet_NaN();
