@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "options.h"
+#include "scan.h"
 #include "trainer.h"
 
 #include "json.h"
@@ -40,6 +41,7 @@ int main(int argc, char** argv) {
 			std::fputs(pnam::usageText().c_str(), stdout);
 			return 0;
 		}
+		if (!opt.scanModel.empty()) return pnam::scan(opt);
 		// param_train installs these for open-ended runs only; here every run can be stopped and keeps its best
 		std::signal(SIGINT, onSignal);
 		std::signal(SIGTERM, onSignal);

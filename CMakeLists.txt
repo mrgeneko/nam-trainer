@@ -59,7 +59,7 @@ endif()
 add_library(pnam STATIC
   src/align.cpp src/audio_io.cpp src/checkpoint.cpp src/dataset.cpp src/engine.cpp src/export.cpp src/init.cpp src/json.cpp
   src/guard.cpp src/loss.cpp src/mapped_file.cpp src/model.cpp src/optim.cpp src/options.cpp src/report.cpp src/rng.cpp
-  src/schedule.cpp src/spectral.cpp src/trainer.cpp)
+  src/scan.cpp src/schedule.cpp src/spectral.cpp src/trainer.cpp)
 target_include_directories(pnam PUBLIC src)
 target_compile_options(pnam PUBLIC ${SIMD_FLAGS} PRIVATE -Wall -Wextra -Wno-unknown-pragmas -Wno-psabi)
 # only the numeric kernels use -ffast-math; the rest keeps IEEE NaN/Inf checks
@@ -91,7 +91,7 @@ include(CTest)
 if(BUILD_TESTING)
   add_executable(pnam-tests tests/tests.cpp)
   target_link_libraries(pnam-tests PRIVATE pnam)
-  foreach(group model loss init rng features reports feature_runs optim schedule plateau sampling export runs resume options align guard bestgate)
+  foreach(group model loss init rng features reports feature_runs optim schedule plateau sampling export runs resume options align guard bestgate scan)
     add_test(NAME ${group} COMMAND pnam-tests ${group} ${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures
              $<TARGET_FILE:pnam-toy-dataset> ${CMAKE_CURRENT_BINARY_DIR}/test_work_${group})
   endforeach()

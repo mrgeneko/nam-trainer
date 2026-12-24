@@ -73,6 +73,10 @@ struct Options {
 	bool staticMode = false, widthsGiven = false; // --static: a zero-knob model from input.wav + target.wav
 	long staticDelay = 0;
 	double headScale = 0, lrGamma = 0; // --head-scale X: constant output scale; --lr-gamma G: exponential decay per epoch
+	// --scan MODEL.param.nam: forward only, no dataset. Raw output peaks of every (corner, window) of --clip, see scan.h
+	std::string scanModel, scanClip, scanCorners, scanOut;
+	double scanChunkS = 5;
+	bool scanDcBlock = true;
 	bool help = false;
 	Json toJson() const;
 };

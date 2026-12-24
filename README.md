@@ -114,6 +114,12 @@ normalization (gain = 10^((-18 - loudness)/20)) a no-op. Static (zero-knob) expo
 
 ### Stability and diagnostics options
 
+## Scanning a model (`--scan`)
+
+`pnam-train --scan MODEL.param.nam --clip CLIP.wav --corners CORNERS.csv --out PEAKS.npy [--chunk-s 5] [--device vulkan] [--no-dc-block]`
+renders every knob corner (one csv row each) through the clip and writes the raw output peak of each 5 s window, after the product's
+20 Hz DC blocker, as float32 `[tiers, corners, windows]`; a non-finite output is +inf. No dataset or training is involved. See `src/scan.h`.
+
 All of these are off unless a value is given; `pnam-train --help` has the exact spellings and defaults. Validation sees the
 whole signal's average, so a few combinations can run away (ESR in the millions) while validation reads normal; these
 options exist to catch that, and the per-combination ESR table (`per_combo_esr_w<N>.csv`, written at the end of a run)

@@ -166,6 +166,11 @@ Options parseOptions(const std::vector<std::string>& args) {
 	dbl("--head-scale", o.headScale);
 	dbl("--lr-gamma", o.lrGamma);
 	str("--init-from", o.initFrom);
+	str("--scan", o.scanModel);
+	str("--clip", o.scanClip);
+	str("--corners", o.scanCorners);
+	str("--out", o.scanOut);
+	dbl("--chunk-s", o.scanChunkS);
 	str("--loudness-ref", o.loudnessRef);
 	valued["--freeze-tiers"] = [&o](const std::string& v) { o.freezeTiers = split(v); };
 	valued["--knob-boost"] = [&o](const std::string& v) {
@@ -191,6 +196,7 @@ Options parseOptions(const std::vector<std::string>& args) {
 		o.progressJson = v == "json";
 	};
 	flags["--static"] = [&] { o.staticMode = true; };
+	flags["--no-dc-block"] = [&] { o.scanDcBlock = false; };
 	flags["--per-tier-clip"] = [&] { o.perTierClip = true; };
 	flags["--skip-nonfinite-grad"] = [&] { o.skipNonfiniteGrad = true; };
 	flags["--trace-weights"] = [&] { o.traceWeights = true; };
@@ -241,6 +247,17 @@ Options parseOptions(const std::vector<std::string>& args) {
 	auto require = [](bool ok, const char* what) {
 		if (!ok) throw std::runtime_error(what);
 	};
+	if (!o.scanModel.empty()) {
+		// --scan is a different job: no dataset, no training; the training options are not read
+		require(!o.scanClip.empty(), "--scan needs --clip CLIP.wav");
+		require(!o.scanCorners.empty(), "--scan needs --corners CORNERS.csv");
+		require(!o.scanOut.empty(), "--scan needs --out PEAKS.npy");
+		require(o.scanChunkS > 0, "--chunk-s must be positive");
+		require(o.device == "cpu" || o.device == "vulkan", "--device is cpu or vulkan");
+		require(o.dataset.empty(), "--scan takes no --dataset");
+		return o;
+	}
+	require(!o.scanClip.empty() + !o.scanCorners.empty() + !o.scanOut.empty() == 0, "--clip, --corners and --out belong to --scan");
 	require(!o.dataset.empty(), "--dataset is required");
 	if (o.staticMode) {
 		if (!o.widthsGiven) o.widths = {3, 8};
@@ -372,6 +389,9 @@ std::string usageText() {
 	       "  --gpu-precision fp32|fp16 (fp32; with --device vulkan only: fp16 keeps the training steps' activations and\n"
 	       "    gradients in half precision, about 25% faster; even widths only, validation stays fp32)\n"
 	       "Static (single-setting) model:\n"
+	       "  --scan MODEL.param.nam --clip CLIP.wav --corners CORNERS.csv --out PEAKS.npy [--chunk-s 5] [--device cpu|vulkan] [--no-dc-block]\n"
+	       "      forward only: raw output peaks of every (corner, window) of the clip, one continuous render per corner through a 20 Hz DC blocker\n"
+	       "      (the product's); see scan.h for the files\n"
 	       "  --static   --dataset DIR holds input.wav (or sweep.wav) and target.wav, optional config.json (name, gear_*);\n"
 	       "             trains with no knobs; one width writes a plain WaveNet .nam, several (default 3,8) a\n"
 	       "             SlimmableContainer of WaveNets, with the FiLM constants folded into the weights\n"

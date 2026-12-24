@@ -10,6 +10,7 @@
 #include <cstring>
 #include <filesystem>
 #include <functional>
+#include <limits>
 #include <map>
 #include <regex>
 #include <sstream>
@@ -37,6 +38,7 @@
 #include "options.h"
 #include "optim.h"
 #include "report.h"
+#include "scan.h"
 #include "schedule.h"
 #include "spectral.h"
 #include "trainer.h"
@@ -919,6 +921,122 @@ static void testAlign() {
 	check(!estimateLag(noise(1000), noise(1000)), "no lag for a very short signal", 0, 0);
 }
 
+
+// --scan: the peaks it writes are the peaks of a continuous render through the DC blocker, per corner and window; the batched
+// renderMany is render() per corner; a non-finite output makes its window and every later one infinite.
+static std::vector<float> readNpyF32(const std::string& path, std::vector<long>& shape) {
+	const std::string raw = readFile(path);
+	check(raw.size() > 10 && raw.compare(0, 6, "\x93NUMPY") == 0, "npy magic", 0, 0);
+	const size_t hlen = static_cast<unsigned char>(raw[8]) | (static_cast<unsigned char>(raw[9]) << 8);
+	const std::string hdr = raw.substr(10, hlen);
+	check(hdr.find("'<f4'") != std::string::npos && hdr.find("False") != std::string::npos, "npy is little-endian float32, C order", 0, 0);
+	check((10 + hlen) % 64 == 0, "npy header is 64-byte aligned", 0, 0);
+	shape.clear();
+	std::stringstream s(hdr.substr(hdr.find('(') + 1, hdr.find(')') - hdr.find('(') - 1));
+	std::string cell;
+	while (std::getline(s, cell, ',')) if (cell.find_first_of("0123456789") != std::string::npos) shape.push_back(std::stol(cell));
+	std::vector<float> v((raw.size() - 10 - hlen) / sizeof(float));
+	std::memcpy(v.data(), raw.data() + 10 + hlen, v.size() * sizeof(float));
+	return v;
+}
+
+static void testScan() {
+	const std::string toy = toyDataset();
+	const Dataset ds(toy, 4096, 0.1, true);
+	Engine e(twoTiers(2), 4);
+	const std::string nam = work + "/scan.param.nam", wav = work + "/scan.wav", csv = work + "/scan_corners.csv", npy = work + "/scan.npy";
+	writeFileAtomic(nam, exportNam(e, fixtureModel(), ds.config, ds.input).dump());
+	const int rate = 48000;
+	std::vector<float> clip(rate * 12);
+	for (size_t i = 0; i < clip.size(); i++)
+		clip[i] = 0.6f * std::sin(2.f * 3.14159265f * (50.f + 0.002f * static_cast<float>(i)) * static_cast<float>(i) / rate);
+	writeWavFloat(wav, clip, rate);
+	writeFileAtomic(csv, "a,b\n0.1,0.9\n0.5,0.5\n1,1\n");
+	auto run = [&](std::vector<std::string> extra) {
+		std::vector<std::string> args = {"--scan", nam, "--clip", wav, "--corners", csv, "--out", npy, "--chunk-s", "2", "--threads", "4"};
+		args.insert(args.end(), extra.begin(), extra.end());
+		check(scan(parseOptions(args)) == 0, "scan returns 0", 0, 0);
+	};
+	run({});
+	std::vector<long> shape;
+	const auto got = readNpyF32(npy, shape);
+	check(shape == std::vector<long>({2, 3, 6}), "shape is [tiers, corners, windows]", static_cast<double>(shape.size()), 3);
+
+	const auto w = fixtureModel();
+	const std::vector<std::vector<float>> corners = {{0.1f, 0.9f}, {0.5f, 0.5f}, {1.f, 1.f}};
+	for (int tier = 0; tier < 2; tier++) {
+		const auto many = e.renderMany(tier, w[tier], clip, corners);
+		for (size_t c = 0; c < corners.size(); c++) {
+			const auto one = e.render(tier, w[tier], clip, corners[c]);
+			double worst = 0;
+			for (size_t i = 0; i < one.size(); i++) worst = std::max(worst, static_cast<double>(std::fabs(one[i] - many[c][i])));
+			check(worst < 1e-5, "renderMany is render() per corner", worst, 1e-5);
+		}
+		const auto want = windowPeaks(many, 2 * rate, rate, true);
+		for (size_t c = 0; c < corners.size(); c++)
+			for (int wi = 0; wi < 6; wi++) {
+				const float g = got[(tier * 3 + c) * 6 + wi];
+				check(std::fabs(g - want[c][wi]) <= 1e-5 * std::max(1.f, want[c][wi]), "peak equals the DC-blocked render's window peak", g, want[c][wi]);
+				// independent recomputation of the blocker for the first window
+				if (wi == 0) {
+					std::vector<double> y(many[c].begin(), many[c].begin() + 2 * rate);
+					const double a = 1.0 - 2.0 * 3.14159265358979323846 * 20.0 / rate;
+					double px = 0, py = 0, m = 0;
+					for (double v : y) { py = v - px + a * py; px = v; m = std::max(m, std::fabs(py)); }
+					check(std::fabs(g - m) <= 1e-5 * std::max(1.0, m), "first window matches an independent blocker", g, m);
+				}
+			}
+	}
+	run({"--no-dc-block"});
+	const auto raw = readNpyF32(npy, shape);
+	const auto rawWant = windowPeaks(e.renderMany(1, w[1], clip, corners), 2 * rate, rate, false);
+	check(std::fabs(raw[(1 * 3 + 2) * 6 + 3] - rawWant[2][3]) < 1e-5, "--no-dc-block gives the raw peaks", raw[(1 * 3 + 2) * 6 + 3], rawWant[2][3]);
+	check(raw != got, "the DC blocker changes the peaks", 0, 0);
+
+#ifdef PNAM_WITH_GPU
+	// the Vulkan engine gives the same peaks as the CPU one (float rounding only); skipped where there is no Vulkan device
+	try {
+		Engine g(twoTiers(2), 4, true);
+		for (int tier = 0; tier < 2; tier++) {
+			const auto cpu = windowPeaks(e.renderMany(tier, w[tier], clip, corners), 2 * rate, rate, true);
+			const auto gpu = windowPeaks(g.renderMany(tier, w[tier], clip, corners), 2 * rate, rate, true);
+			for (size_t c = 0; c < corners.size(); c++)
+				for (int wi = 0; wi < 6; wi++)
+					check(std::fabs(cpu[c][wi] - gpu[c][wi]) <= 1e-4 * std::max(1.f, cpu[c][wi]), "Vulkan peaks equal the CPU peaks", gpu[c][wi], cpu[c][wi]);
+		}
+		run({"--device", "vulkan"});
+		const auto viaGpu = readNpyF32(npy, shape);
+		double worst = 0;
+		for (size_t i = 0; i < viaGpu.size(); i++) worst = std::max(worst, static_cast<double>(std::fabs(viaGpu[i] - got[i])));
+		check(worst < 1e-4, "--scan --device vulkan equals the CPU scan", worst, 1e-4);
+	} catch (const std::exception& ex) {
+		std::printf("note: GPU scan check skipped (%s)\n", ex.what());
+	}
+#endif
+
+	// a non-finite sample in window 1 (4.5 s): window 0 is finite, windows 1.. are infinite through the blocker
+	std::vector<float> bad = clip;
+	bad[static_cast<size_t>(4.5 * rate)] = std::numeric_limits<float>::quiet_NaN();
+	writeWavFloat(wav, bad, rate);
+	run({});
+	const auto inf = readNpyF32(npy, shape);
+	for (int tier = 0; tier < 2; tier++)
+		for (int c = 0; c < 3; c++) {
+			check(std::isfinite(inf[(tier * 3 + c) * 6 + 0]) && std::isfinite(inf[(tier * 3 + c) * 6 + 1]), "windows before the NaN stay finite", 0, 0);
+			for (int wi = 2; wi < 6; wi++)
+				check(std::isinf(inf[(tier * 3 + c) * 6 + wi]), "a window with a non-finite output is +inf", inf[(tier * 3 + c) * 6 + wi], 0);
+		}
+
+	// the corners file is checked
+	writeFileAtomic(csv, "0.1,0.9,0.5\n");
+	bool threw = false;
+	try { run({}); } catch (const std::exception&) { threw = true; }
+	check(threw, "a corner with the wrong number of values is refused", 0, 0);
+	threw = false;
+	try { parseOptions({"--scan", nam, "--clip", wav}); } catch (const std::exception&) { threw = true; }
+	check(threw, "--scan without --corners and --out is refused", 0, 0);
+}
+
 int main(int argc, char** argv) {
 	if (argc < 5) {
 		std::fprintf(stderr, "usage: pnam-tests GROUP FIXTURES TOY_TOOL WORK\n");
@@ -933,7 +1051,7 @@ int main(int argc, char** argv) {
 	    {"features", testFeatures}, {"reports", testReports}, {"feature_runs", testFeatureRuns},
 	    {"optim", testOptim}, {"schedule", testSchedule}, {"plateau", testPlateau},   {"sampling", testSampling},
 	    {"export", testExport}, {"runs", testRuns},         {"resume", testResume}, {"resume-exp", testResumeExponential}, {"options", testOptions},
-	    {"align", testAlign}, {"guard", testGuardBudget}, {"bestgate", testBestGate}};
+	    {"align", testAlign}, {"guard", testGuardBudget}, {"bestgate", testBestGate}, {"scan", testScan}};
 	try {
 		const auto g = groups.find(group);
 		if (g == groups.end()) throw std::runtime_error("unknown group " + group);

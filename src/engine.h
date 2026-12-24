@@ -54,6 +54,10 @@ public:
 	// causal forward of one tier over audio of any length (same as one pass with zero history)
 	std::vector<float> render(int tier, const std::vector<float>& w, const std::vector<float>& audio,
 	                          const std::vector<float>& knobs);
+	// render() for several knob vectors over the same audio, every (knob vector, block) pair batched together (on the GPU
+	// in as few submissions as the buffers allow). out[k] is what render(tier, w, audio, knobs[k]) returns, to float rounding.
+	std::vector<std::vector<float>> renderMany(int tier, const std::vector<float>& w, const std::vector<float>& audio,
+	                                           const std::vector<std::vector<float>>& knobs);
 
 private:
 	struct Worker {

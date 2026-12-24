@@ -449,4 +449,62 @@ std::vector<float> Engine::render(int i, const std::vector<float>& w, const std:
 	return out;
 }
 
+
+std::vector<std::vector<float>> Engine::renderMany(int i, const std::vector<float>& w, const std::vector<float>& audio,
+                                                    const std::vector<std::vector<float>>& knobs) {
+	const long n = static_cast<long>(audio.size());
+	const long P = lo_[i].P;
+	const long hist = historyLength();
+	const long block = 32768, len = hist + block;
+	const long blocks = (n + block - 1) / block;
+	const long corners = static_cast<long>(knobs.size());
+	for (const auto& k : knobs)
+		if (static_cast<long>(k.size()) < P) throw std::runtime_error("renderMany: a knob vector is shorter than the model's parameter count");
+	std::vector<std::vector<float>> out(corners, std::vector<float>(n));
+	if (n == 0 || corners == 0) return out;
+	// the input of block k and where its x[0] sits in the signal (the same rule as render(): a block whose history reaches
+	// before the signal starts from sample 0, which is the true zero state)
+	auto blockInput = [&](long k, float* x) -> long {
+		const long from = k * block - hist;
+		const long offset = from < 0 ? 0 : from;
+		for (long t = 0; t < len; t++) {
+			const long s = offset + t;
+			x[t] = s < n ? audio[s] : 0.f;
+		}
+		return offset;
+	};
+	auto blockOutput = [&](std::vector<float>& dst, long k, long offset, const float* y) {
+		for (long t = k * block; t < std::min(n, (k + 1) * block); t++) dst[t] = y[t - offset];
+	};
+	if (gpu_) {
+		// the input blocks are shared by every corner; chunk the corners to bound the host buffers
+		const long perChunk = std::max<long>(1, (256L << 20) / (static_cast<long>(sizeof(float)) * len * blocks));
+		std::vector<float> xb(static_cast<size_t>(blocks) * len);
+		std::vector<long> offsets(blocks);
+		for (long k = 0; k < blocks; k++) offsets[k] = blockInput(k, &xb[k * len]);
+		for (long c0 = 0; c0 < corners; c0 += perChunk) {
+			const long cn = std::min(perChunk, corners - c0);
+			std::vector<float> X(static_cast<size_t>(cn) * blocks * len), Y(X.size()), K(static_cast<size_t>(cn) * blocks * P);
+			for (long c = 0; c < cn; c++)
+				for (long k = 0; k < blocks; k++) {
+					const long e = c * blocks + k;
+					std::copy(&xb[k * len], &xb[k * len] + len, &X[e * len]);
+					std::copy(knobs[c0 + c].begin(), knobs[c0 + c].begin() + P, &K[e * P]);
+				}
+			gpuForward(i, w.data(), cn * blocks, len, X.data(), K.data(), Y.data());
+			for (long c = 0; c < cn; c++)
+				for (long k = 0; k < blocks; k++) blockOutput(out[c0 + c], k, offsets[k], &Y[(c * blocks + k) * len]);
+		}
+		return out;
+	}
+	parallel(corners * blocks, [&](Worker& wk, long e) {
+		const long c = e / blocks, k = e % blocks;
+		std::vector<float> x(len), y(len);
+		const long offset = blockInput(k, x.data());
+		tier(wk, i, len).forward(w.data(), x.data(), knobs[c].data(), y.data());
+		blockOutput(out[c], k, offset, y.data());
+	});
+	return out;
+}
+
 } // namespace pnam
